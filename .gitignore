@@ -1,0 +1,12 @@
+node_modules/
+
+# logs and pictures written by tests/run-e2e.sh
+build/
+
+# Python
+__pycache__/
+*.pyc
+
+# credentials of a local environment
+.env
+.env.*

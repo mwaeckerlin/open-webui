@@ -1,0 +1,10 @@
+.git
+.github
+node_modules
+tests
+build
+*.md
+**/__pycache__
+# credentials of a local environment never enter a build context
+.env
+**/.env

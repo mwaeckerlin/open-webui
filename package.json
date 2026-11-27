@@ -1,0 +1,20 @@
+{
+  "name": "@mwaeckerlin/open-webui",
+  "version": "1.0.0",
+  "description": "Docker image of Open WebUI from the latest upstream release: LiteLLM as the only model backend, sign-in through the trusted header of Authentik, models baked in, no telemetry, no shell",
+  "scripts": {
+    "build": "docker compose build",
+    "build:doc": "plantuml -tsvg ARCHITECTURE.md",
+    "start": "docker compose up --build --force-recreate --remove-orphans",
+    "start:daemon": "docker compose up -d --build --force-recreate --remove-orphans",
+    "start:dev": "docker compose up --build --force-recreate --remove-orphans",
+    "stop": "docker compose down",
+    "deploy": "docker compose push open-webui",
+    "test": "bash tests/run-all.sh",
+    "test:docs": "bash tests/docs-contract.sh",
+    "test:compose": "bash tests/compose-contract.sh",
+    "test:unit": "python3 -W error -m unittest discover -s tests/unit -v",
+    "test:image": "bash tests/image-contract.sh mwaeckerlin/open-webui",
+    "test:e2e": "bash tests/run-e2e.sh"
+  }
+}

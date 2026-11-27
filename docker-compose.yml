@@ -1,0 +1,39 @@
+# Open WebUI behind a reverse proxy that signs the user in, such as Traefik
+# with the forwardAuth middleware of Authentik; the key of LiteLLM comes as a
+# Docker secret. Port 8080 must be reachable only through that proxy: whoever
+# reaches it directly signs in as anybody with the header.
+services:
+  open-webui:
+    image: mwaeckerlin/open-webui
+    build:
+      context: .
+      target: open-webui
+    user: "100:1000"
+    # shared-access: a numeric user gets no supplementary group of the image
+    group_add:
+      - "500"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    ports:
+      # every address of the host, IPv4 and IPv6, unless BIND_ADDRESS names one
+      - "${BIND_ADDRESS:+${BIND_ADDRESS:-}:}8092:8080"
+    environment:
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY_FILE: /run/secrets/open_webui_litellm_key
+      WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-authentik-email
+      WEBUI_AUTH_TRUSTED_NAME_HEADER: X-authentik-name
+    secrets:
+      - open_webui_litellm_key
+    volumes:
+      - data:/data
+
+secrets:
+  open_webui_litellm_key:
+    environment: OPEN_WEBUI_LITELLM_KEY
+
+volumes:
+  # webui.db, uploads, the vector database, the cache and the secret key
+  data:

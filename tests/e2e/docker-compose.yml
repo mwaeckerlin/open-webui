@@ -1,0 +1,92 @@
+# End-to-end stack of tests/run-e2e.sh, which names the compose project after
+# the checkout. The network is internal: open-webui reaches nothing outside
+# the stack, which proves that it starts, serves the page and chats without
+# downloading anything. The stand-in answers in place of LiteLLM. The keys
+# are test values of this stack only.
+
+# the machine queue attributes the containers to the run that started them
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+
+services:
+  # the settings and the hardening of docker-compose.yml
+  open-webui:
+    image: mwaeckerlin/open-webui
+    labels: *labels
+    user: "100:1000"
+    group_add:
+      - "500"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    environment:
+      # the restart phase switches to the second key and the second address
+      OPENAI_API_BASE_URL: ${E2E_OPENAI_URL:-http://stand-in:8000/v1}
+      OPENAI_API_KEY_FILE: /run/secrets/${E2E_KEY_SECRET:-litellm_key_a}
+      WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-authentik-email
+      WEBUI_AUTH_TRUSTED_NAME_HEADER: X-authentik-name
+      # the first phase runs with the image default false; the restart phase
+      # sets true, as a deployment does that shows every model to every user,
+      # so the role user of Chromium can chat
+      BYPASS_MODEL_ACCESS_CONTROL: ${E2E_BYPASS_MODEL_ACCESS_CONTROL:-false}
+      DEFAULT_MODELS: stand-in-model
+    secrets:
+      - litellm_key_a
+      - litellm_key_b
+    volumes:
+      - data:/data
+    networks:
+      - e2e
+
+  stand-in:
+    image: mwaeckerlin/open-webui-e2e-check
+    labels: *labels
+    entrypoint: ["/opt/open-webui/venv/bin/python", "/opt/open-webui-tests/stand_in.py"]
+    healthcheck:
+      disable: true
+    networks:
+      e2e:
+        aliases:
+          - stand-in-b
+
+  check:
+    build: .
+    image: mwaeckerlin/open-webui-e2e-check
+    labels: *labels
+    environment:
+      OPEN_WEBUI_URL: http://open-webui:8080
+      STAND_IN_URL: http://stand-in:8000
+      E2E_LITELLM_KEY_A: ${E2E_LITELLM_KEY_A:-}
+      E2E_LITELLM_KEY_B: ${E2E_LITELLM_KEY_B:-}
+      E2E_TOKEN: ${E2E_TOKEN:-}
+    healthcheck:
+      disable: true
+    volumes:
+      - data:/data:ro
+    networks:
+      - e2e
+
+  # Chromium with the headers of Authentik's forwardAuth middleware
+  browser:
+    build: browser
+    image: mwaeckerlin/open-webui-e2e-browser
+    labels: *labels
+    environment:
+      OPEN_WEBUI_URL: http://open-webui:8080
+    networks:
+      - e2e
+
+secrets:
+  litellm_key_a:
+    environment: E2E_LITELLM_KEY_A
+  litellm_key_b:
+    environment: E2E_LITELLM_KEY_B
+
+volumes:
+  data:
+
+networks:
+  e2e:
+    internal: true
