@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-11-30 **1.0.4**
+    - The upgrade step `start.py --reindex <e-mail of an administrator>` works with every sign-in mode: a deployment that signs in through OpenID Connect alone, with the password sign-in and the login form switched off and no trusted header, can run it now, and it still refuses an unknown address and a user who is no administrator
+
 - 2026-11-30 **1.0.3**
     - Version 1.0.2 was not published, because its test run on amd64 failed: the speech sample was transcribed as «asked not what your country can do for you», and the test accepted only «ask not». The test accepts both spellings; the image of 1.0.3 carries the changes of 1.0.2 (arm64 build, filelock 4.3.2 with unstructured 0.27.38, no chromadb server)
 

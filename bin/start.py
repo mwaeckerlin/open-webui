@@ -38,8 +38,10 @@ no shell in between.
                                          below SRC reads into OUT, for the build
     start.py --reindex EMAIL             in the running container: embed every
                                          knowledge base, memory and file again,
-                                         signed in as the administrator EMAIL
+                                         as the administrator EMAIL, with every
+                                         sign-in mode of Open WebUI
 """
+import datetime
 import json
 import os
 import re
@@ -81,6 +83,8 @@ WITHOUT_EFFECT = {
     "WHISPER_MODEL_DIR": "the image holds no speech model; remove it",
 }
 # the three calls of «Reindex» in Admin Panel, Settings, Documents
+# validity of the token of the reindex, which stays in this process
+TOKEN_VALIDITY = datetime.timedelta(hours=6)
 REINDEX_CALLS = ("/api/v1/knowledge/reindex", "/api/v1/knowledge/metadata/reindex", "/api/v1/memories/reindex")
 
 
@@ -271,49 +275,57 @@ def call(base, method, path, headers, body=None, timeout=3600):
 
 
 def stored_records(email, backend=BACKEND_DIRECTORY):
-    """The role of the account of email, None without one, and the id of every
+    """The role of the account of email, None without one, the id of every
     stored file of every user, read through the models of Open WebUI from its
-    database, whatever BYPASS_ADMIN_ACCESS_CONTROL says."""
+    database, whatever BYPASS_ADMIN_ACCESS_CONTROL says, and, for an active
+    administrator, his session token, signed by the function Open WebUI issues
+    its own tokens with, from the secret key of the server."""
     import asyncio
     if backend not in sys.path:
         sys.path.insert(0, backend)
+    from open_webui.models.auths import Auths
     from open_webui.models.files import Files
     from open_webui.models.users import Users
+    from open_webui.utils.auth import create_token
 
     async def read():
         user = await Users.get_user_by_email(email.lower())
-        return (user.role if user else None), [file.id for file in await Files.get_files()]
+        files = [file.id for file in await Files.get_files()]
+        if user is None or user.role != "admin":
+            return (user.role if user else None), files, None
+        auth = await Auths.get_auth_by_id(user.id)
+        if auth is None or not auth.active:
+            raise SystemExit(f"start: the account {email} is not active; name the e-mail address of an active administrator")
+        token = create_token({"id": user.id, "typ": "automation", "session_stamp": auth.session_stamp},
+                             expires_delta=TOKEN_VALIDITY)
+        return user.role, files, token
 
     return asyncio.run(read())
 
 
-def reindex(email, environment, base=f"http://127.0.0.1:{PORT}", records=stored_records):
+def reindex(email, base=f"http://127.0.0.1:{PORT}", records=stored_records):
     """Embed every stored document again with the embedding model of now.
 
-    The account of email must exist as an administrator in the database
-    before anything signs in, so the trusted header creates no account. The
+    The account of email must exist as an administrator in the database, so
+    the reindex creates no account, and it needs no sign-in mode of Open
+    WebUI: its token comes from the database and the secret key. The
     three calls of «Reindex» in Admin Panel, Settings, Documents rebuild the
     knowledge bases, their metadata and the memories; every file of every
     user, the files attached to chats among them, is then embedded again from
     its stored text, as «Save» of its indexed text in the page does. A file
     that fails is named, the others go on, and the exit is 1; a second run
     embeds everything again."""
-    header = environment.get("WEBUI_AUTH_TRUSTED_EMAIL_HEADER")
-    if not header:
-        raise SystemExit("start: --reindex signs in through the header in WEBUI_AUTH_TRUSTED_EMAIL_HEADER, "
-                         "which is not set")
-    role, files = records(email)
+    role, files, token = records(email)
     if role is None:
         raise SystemExit(f"start: no account has the e-mail address {email}; name the address of an administrator")
     if role != "admin":
         raise SystemExit(f"start: {email} is no administrator; name the e-mail address of an administrator")
+    headers = {"Authorization": f"Bearer {token}"}
     try:
-        user = call(base, "POST", "/api/v1/auths/signin", {header: email}, {"email": "", "password": ""})
-        headers = {header: email, "Authorization": f"Bearer {user['token']}"}
         for path in REINDEX_CALLS:
             call(base, "POST", path, headers)
             print(f"start: {path} done", flush=True)
-    except (Refused, OSError, ValueError, KeyError, TypeError) as error:
+    except (Refused, OSError, ValueError) as error:
         raise SystemExit(f"start: the reindex at {base} stopped, run it again: {error}")
     embedded, empty, failed = 0, 0, []
     for identifier in files:
@@ -359,7 +371,7 @@ def main():
         # a DATABASE_URL_FILE among them, and the session key it stored, which
         # Open WebUI requires at import
         os.environ.update(secret_key(secrets_from_files(dict(os.environ), known_variables())))
-        return reindex(arguments[1], os.environ)
+        return reindex(arguments[1])
     environment = check_settings(dict(os.environ))
     environment = secret_key(litellm_for_documents_and_speech(secrets_from_files(environment, known_variables())))
     os.chdir(BACKEND_DIRECTORY)

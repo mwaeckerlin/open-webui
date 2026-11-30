@@ -86,6 +86,22 @@ services:
     volumes:
       - upgrade:/data
 
+  # the same volume for a deployment that signs in through OpenID Connect
+  # alone: no trusted header, no password sign-in, no login form
+  upgraded-oidc:
+    <<: *open-webui
+    environment:
+      <<: *open-webui-environment
+      WEBUI_AUTH_TRUSTED_EMAIL_HEADER: ""
+      WEBUI_AUTH_TRUSTED_NAME_HEADER: ""
+      ENABLE_PASSWORD_AUTH: "false"
+      ENABLE_LOGIN_FORM: "false"
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY_FILE: /run/secrets/litellm_key_a
+      BYPASS_ADMIN_ACCESS_CONTROL: "false"
+    volumes:
+      - upgrade:/data
+
   # LiteLLM answers under the address and with the key of the phase: the
   # restart phase recreates it as litellm-b with the second key, so the first
   # address no longer resolves and the first key is refused

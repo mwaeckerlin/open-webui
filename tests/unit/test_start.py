@@ -292,7 +292,7 @@ class Reindex(unittest.TestCase):
     """--reindex against a stand-in for Open WebUI that records each request,
     with the accounts and files of the database given directly."""
 
-    HEADER = {"WEBUI_AUTH_TRUSTED_EMAIL_HEADER": "X-authentik-email"}
+    TOKEN = "t0ken-of-the-administrator"
 
     def serve(self, files=(("f1", "harbour text"), ("f2", ""), ("f3", "river text")), broken=()):
         calls = []
@@ -308,6 +308,8 @@ class Reindex(unittest.TestCase):
 
             def do_GET(self):
                 calls.append(("GET", self.path, self.headers.get("X-authentik-email"), self.headers.get("Authorization")))
+                if self.headers.get("Authorization") != f"Bearer {Reindex.TOKEN}":
+                    return self.answer(401, {"detail": "Not authenticated"})
                 identifier = self.path.split("/")[4]
                 if identifier in broken:
                     return self.answer(200, b"<html>no JSON")
@@ -317,8 +319,8 @@ class Reindex(unittest.TestCase):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"null")
                 calls.append(("POST", self.path, self.headers.get("X-authentik-email"), body))
-                if self.path == "/api/v1/auths/signin":
-                    return self.answer(200, {"token": "t0ken", "role": "admin"})
+                if self.headers.get("Authorization") != f"Bearer {Reindex.TOKEN}":
+                    return self.answer(401, {"detail": "Not authenticated"})
                 if self.path.endswith("/data/content/update") and "fail" in body["content"]:
                     return self.answer(500, {"detail": "Failed to process indexed text."})
                 return self.answer(200, True)
@@ -335,25 +337,25 @@ class Reindex(unittest.TestCase):
     def test_knowledge_memories_and_every_file_of_every_user_are_embedded_again(self):
         base, calls, files = self.serve()
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(start.reindex("Admin@Example.com", self.HEADER, base, lambda email: ("admin", files)), 0)
+            self.assertEqual(start.reindex("Admin@Example.com", base, lambda email: ("admin", files, self.TOKEN)), 0)
         posts = [(path, body) for method, path, _, body in calls if method == "POST"]
         self.assertEqual(posts, [
-            ("/api/v1/auths/signin", {"email": "", "password": ""}),
             ("/api/v1/knowledge/reindex", None),
             ("/api/v1/knowledge/metadata/reindex", None),
             ("/api/v1/memories/reindex", None),
             ("/api/v1/files/f1/data/content/update", {"content": "harbour text"}),
             ("/api/v1/files/f3/data/content/update", {"content": "river text"}),
         ])
-        self.assertTrue(all(email == "Admin@Example.com" for _, _, email, _ in calls))
         self.assertIn("2 of 3 files embedded again, 1 without text, 0 failed", str(printed.call_args_list))
+        # no sign-in mode is used and the token stays out of every output
+        self.assertTrue(all(email is None for _, _, email, _ in calls))
+        self.assertNotIn(self.TOKEN, str(printed.call_args_list))
 
     def test_a_file_that_fails_is_named_and_the_others_go_on(self):
         base, calls, files = self.serve(files=(("f1", "fail"), ("f2", "river text"), ("f3", "x")), broken=("f3",))
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(start.reindex("admin@example.com", self.HEADER, base, lambda email: ("admin", files)), 1)
-        self.assertIn(("POST", "/api/v1/files/f2/data/content/update", "admin@example.com", {"content": "river text"}),
-                      calls)
+            self.assertEqual(start.reindex("admin@example.com", base, lambda email: ("admin", files, self.TOKEN)), 1)
+        self.assertIn(("POST", "/api/v1/files/f2/data/content/update", None, {"content": "river text"}), calls)
         lines = str(printed.call_args_list)
         self.assertIn("1 of 3 files embedded again, 0 without text, 2 failed", lines)
         self.assertIn("file f1: POST /api/v1/files/f1/data/content/update answered 500", lines)
@@ -362,52 +364,86 @@ class Reindex(unittest.TestCase):
 
     def test_an_open_webui_that_does_not_answer_ends_in_a_message(self):
         with self.assertRaises(SystemExit) as stop:
-            start.reindex("admin@example.com", self.HEADER, "http://127.0.0.1:9", lambda email: ("admin", ["f1"]))
+            start.reindex("admin@example.com", "http://127.0.0.1:9", lambda email: ("admin", ["f1"], self.TOKEN))
         self.assertIn("run it again", str(stop.exception))
 
     def test_an_unknown_address_stops_it_before_any_sign_in(self):
         base, calls, _ = self.serve()
         with self.assertRaises(SystemExit) as stop:
-            start.reindex("nobody@example.com", self.HEADER, base, lambda email: (None, ["f1"]))
+            start.reindex("nobody@example.com", base, lambda email: (None, ["f1"], None))
         self.assertIn("no account has the e-mail address nobody@example.com", str(stop.exception))
         self.assertEqual(calls, [])
 
     def test_a_user_who_is_no_administrator_stops_it_before_any_sign_in(self):
         base, calls, _ = self.serve()
         with self.assertRaises(SystemExit) as stop:
-            start.reindex("user@example.com", self.HEADER, base, lambda email: ("user", ["f1"]))
+            start.reindex("user@example.com", base, lambda email: ("user", ["f1"], None))
         self.assertIn("user@example.com is no administrator", str(stop.exception))
         self.assertEqual(calls, [])
 
-    def test_without_the_trusted_header_it_stops_and_names_the_variable(self):
-        with self.assertRaises(SystemExit) as stop:
-            start.reindex("admin@example.com", {}, "http://127.0.0.1:9", lambda email: ("admin", []))
-        self.assertIn("WEBUI_AUTH_TRUSTED_EMAIL_HEADER", str(stop.exception))
+    def test_it_needs_no_trusted_header_and_no_sign_in_mode(self):
+        base, calls, files = self.serve()
+        with mock.patch.dict(os.environ, {"ENABLE_PASSWORD_AUTH": "false", "ENABLE_LOGIN_FORM": "false"}, clear=False), \
+                mock.patch("builtins.print"):
+            os.environ.pop("WEBUI_AUTH_TRUSTED_EMAIL_HEADER", None)
+            self.assertEqual(start.reindex("admin@example.com", base, lambda email: ("admin", files, self.TOKEN)), 0)
+        self.assertNotIn("/api/v1/auths/signin", [path for _, path, _, _ in calls])
 
-    def test_the_records_come_from_the_models_of_open_webui(self):
-        # a stand-in for the package open_webui with its user and file models
+    def backend(self, active=True):
+        """A stand-in for the package open_webui with its user, file and
+        auth models and its token function."""
         backend = tempfile.TemporaryDirectory()
         self.addCleanup(backend.cleanup)
-        models = pathlib.Path(backend.name, "open_webui", "models")
-        models.mkdir(parents=True)
-        (models.parent / "__init__.py").write_text("")
-        (models / "__init__.py").write_text("")
-        (models / "users.py").write_text(
-            "class User:\n    role = 'admin'\n"
+        package = pathlib.Path(backend.name, "open_webui")
+        for directory in (package, package / "models", package / "utils"):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "__init__.py").write_text("")
+        (package / "models" / "users.py").write_text(
+            "class User:\n    def __init__(self, id, role):\n        self.id, self.role = id, role\n"
             "class Table:\n"
             "    async def get_user_by_email(self, email):\n"
-            "        return User() if email == 'admin@example.com' else None\n"
+            "        return {'admin@example.com': User('a1', 'admin'), 'user@example.com': User('u1', 'user')}.get(email)\n"
             "Users = Table()\n")
-        (models / "files.py").write_text(
+        (package / "models" / "files.py").write_text(
             "class File:\n    def __init__(self, id):\n        self.id = id\n"
             "class Table:\n"
             "    async def get_files(self):\n"
             "        return [File('of-the-admin'), File('of-a-role-user')]\n"
             "Files = Table()\n")
+        (package / "models" / "auths.py").write_text(
+            "class Auth:\n    session_stamp = 'stamp-of-a1'\n    active = " + repr(active) + "\n"
+            "class Table:\n"
+            "    async def get_auth_by_id(self, id):\n"
+            "        return Auth() if id == 'a1' else None\n"
+            "Auths = Table()\n")
+        (package / "utils" / "auth.py").write_text(
+            "def create_token(data, expires_delta=None):\n"
+            "    return '|'.join([data['id'], data['typ'], data['session_stamp'], str(expires_delta.total_seconds())])\n")
         self.addCleanup(lambda: [sys.modules.pop(name, None) for name in list(sys.modules) if name.startswith("open_webui")])
         self.addCleanup(lambda: sys.path.remove(backend.name) if backend.name in sys.path else None)
-        self.assertEqual(start.stored_records("Admin@Example.com", backend.name), ("admin", ["of-the-admin", "of-a-role-user"]))
-        self.assertEqual(start.stored_records("nobody@example.com", backend.name)[0], None)
+        return backend.name
+
+    def test_the_records_come_from_the_models_of_open_webui(self):
+        backend = self.backend()
+        role, files, _ = start.stored_records("Admin@Example.com", backend)
+        self.assertEqual((role, files), ("admin", ["of-the-admin", "of-a-role-user"]))
+        self.assertEqual(start.stored_records("nobody@example.com", backend)[0], None)
+
+    def test_the_token_of_an_administrator_is_made_with_the_token_function_of_open_webui(self):
+        role, _, token = start.stored_records("admin@example.com", self.backend())
+        self.assertEqual(role, "admin")
+        self.assertEqual(token, "a1|automation|stamp-of-a1|" + str(start.TOKEN_VALIDITY.total_seconds()))
+        self.assertLessEqual(start.TOKEN_VALIDITY, start.datetime.timedelta(hours=24))
+
+    def test_no_token_is_made_for_a_role_user_or_an_unknown_address(self):
+        backend = self.backend()
+        self.assertEqual(start.stored_records("user@example.com", backend)[::2], ("user", None))
+        self.assertEqual(start.stored_records("nobody@example.com", backend)[::2], (None, None))
+
+    def test_an_inactive_administrator_stops_it(self):
+        with self.assertRaises(SystemExit) as stop:
+            start.stored_records("admin@example.com", self.backend(active=False))
+        self.assertIn("admin@example.com is not active", str(stop.exception))
 
 
 class Health(unittest.TestCase):

@@ -29,6 +29,7 @@ export OPEN_WEBUI_SOURCE
 
 GROUPS_IN_ORDER=(build docs compose unit image audit e2e)
 NEEDS_IMAGE=(image audit e2e)
+UPGRADE_PATH=false
 FROM="${GROUPS_IN_ORDER[0]}"
 TO="${GROUPS_IN_ORDER[-1]}"
 while [[ $# -gt 0 ]]; do
@@ -36,7 +37,9 @@ while [[ $# -gt 0 ]]; do
         --list) printf '%s\n' "${GROUPS_IN_ORDER[@]}"; exit 0 ;;
         --from) FROM="${2:-}"; shift 2 ;;
         --to) TO="${2:-}"; shift 2 ;;
-        *) echo "usage: tests/run-all.sh [--list] [--from <group>] [--to <group>]" >&2; exit 2 ;;
+        # build, unit, image and the upgrade path of e2e, for a change of `start.py --reindex`
+        --upgrade-path) UPGRADE_PATH=true; shift ;;
+        *) echo "usage: tests/run-all.sh [--list] [--from <group>] [--to <group>] [--upgrade-path]" >&2; exit 2 ;;
     esac
 done
 index() {
@@ -47,6 +50,10 @@ index() {
     echo "tests/run-all.sh: unknown group «$1», the groups are: ${GROUPS_IN_ORDER[*]}" >&2
     return 1
 }
+if [[ "${UPGRADE_PATH}" == true ]]; then
+    GROUPS_IN_ORDER=(build unit image e2e)
+    export E2E_UPGRADE_ONLY=true
+fi
 FIRST=$(index "${FROM}") || exit 2
 LAST=$(index "${TO}") || exit 2
 if [[ ${FIRST} -gt ${LAST} ]]; then

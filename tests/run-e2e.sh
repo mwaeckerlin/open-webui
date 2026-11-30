@@ -4,7 +4,8 @@
 # speech and the stand-in for the chat model. The start refuses the text in
 # PDF images without Tika. The previous release builds a knowledge base and a
 # chat file on a volume of its own; this release finds neither until
-# `start.py --reindex` embeds them anew through LiteLLM. Then the page, the sign-in through the trusted header, the closed
+# `start.py --reindex` embeds them anew through LiteLLM, in a container with
+# OpenID Connect alone and in one with the trusted header. Then the page, the sign-in through the trusted header, the closed
 # sign-up, the chat, the documents and the speech with the key from the file
 # secret and the data volume; a new container with another key, another
 # address of LiteLLM and every model shown to every user; Chromium with chat,
@@ -119,7 +120,7 @@ echo "  PASS  this_release_becomes_healthy_on_the_volume_of_the_previous_one"
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-after || FAIL=1
 # the reindex of the upgrade in README.md, run in the container as an operator does
 reindex() {
-    docker exec "$(container upgraded)" /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --reindex "$1" 2>&1
+    docker exec "$(container "${2:-upgraded}")" /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --reindex "$1" 2>&1
 }
 # an address without an account and a role user are refused before anything
 # signs in; upgrade-reindexed checks that no account was created
@@ -134,6 +135,29 @@ for refused in "unknown@e2e.test:no account has the e-mail address unknown@e2e.t
         FAIL=1
     fi
 done
+# the same volume in a container that signs in through OpenID Connect alone,
+# with no trusted header, no password sign-in and no login form: the reindex
+# runs there first, and the check on the header container afterwards finds
+# the documents it embedded
+"${COMPOSE[@]}" logs --no-color upgraded >> "${LOG}" 2>&1
+"${COMPOSE[@]}" rm -sf upgraded > /dev/null 2>&1
+"${COMPOSE[@]}" up -d upgraded-oidc || exit 1
+wait_healthy upgraded-oidc || exit 1
+E2E_CHECK_URL=http://upgraded-oidc:8080 "${COMPOSE[@]}" run --rm check upgrade-oidc-only || FAIL=1
+REINDEX=$(reindex admin@e2e.test upgraded-oidc)
+STATUS=$?
+echo "${REINDEX}" | sed 's/^/        /'
+if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* ]]; then
+    echo "  PASS  reindex_without_trusted_header_and_sign_in_modes_embeds_every_file_again"
+else
+    echo "  FAIL  reindex_without_trusted_header_and_sign_in_modes_embeds_every_file_again: exit ${STATUS}"
+    FAIL=1
+fi
+"${COMPOSE[@]}" logs --no-color upgraded-oidc >> "${LOG}" 2>&1
+"${COMPOSE[@]}" rm -sf upgraded-oidc > /dev/null 2>&1
+"${COMPOSE[@]}" up -d upgraded || exit 1
+wait_healthy upgraded || exit 1
+E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reindexed || FAIL=1
 REINDEX=$(reindex admin@e2e.test)
 STATUS=$?
 echo "${REINDEX}" | sed 's/^/        /'
@@ -146,6 +170,13 @@ fi
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reindexed || FAIL=1
 "${COMPOSE[@]}" logs --no-color upgraded >> "${LOG}" 2>&1
 "${COMPOSE[@]}" rm -sf upgraded > /dev/null 2>&1
+
+# E2E_UPGRADE_ONLY=true ends the run after the upgrade path, for a change that
+# touches only `start.py --reindex`
+if [[ "${E2E_UPGRADE_ONLY:-}" == true ]]; then
+    [[ ${FAIL} -eq 0 ]] && echo "==> Open WebUI end to end, upgrade path: green" && exit 0
+    exit 1
+fi
 
 "${COMPOSE[@]}" up -d open-webui || exit 1
 wait_healthy open-webui || exit 1

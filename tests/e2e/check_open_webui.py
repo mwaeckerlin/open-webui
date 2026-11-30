@@ -11,6 +11,8 @@ are test values of the stack.
                                         is found before the reindex
     check_open_webui.py upgrade-reindexed  after `start.py --reindex`: both are
                                         found through LiteLLM
+    check_open_webui.py upgrade-oidc-only  the container of the reindex has no
+                                        header and no password sign-in
     check_open_webui.py first           page, health, sign-in with and without
                                         the trusted header, no model for a role
                                         user by default, no sign-up, chat,
@@ -358,6 +360,18 @@ def upgrade_reindexed():
           f"users {known}")
 
 
+def upgrade_oidc_only():
+    """The container of the reindex without a trusted header and without the
+    password sign-in and the login form: no sign-in works there, so the
+    reindex cannot depend on one."""
+    status, answer, _ = sign_in(ADMIN)
+    check("oidc_only_header_sign_in_refused", status >= 400 and not answer.get("token"),
+          f"status {status}: {json.dumps(answer)[:300]}")
+    status, text, _ = request("POST", URL + "/api/v1/auths/signin", {"email": ADMIN, "password": "x"})
+    check("oidc_only_password_sign_in_refused", status >= 400 and not parsed(text).get("token"),
+          f"status {status}: {text[:300]}")
+
+
 def first():
     status, text, _ = request("GET", URL + "/")
     check("page_served", status == 200 and "<title>Open WebUI</title>" in text, f"status {status}: {text[:200]}")
@@ -495,7 +509,7 @@ def restarted():
 def main():
     phase = sys.argv[1]
     {"upgrade-before": upgrade_before, "upgrade-after": upgrade_after, "upgrade-reindexed": upgrade_reindexed,
-     "first": first, "database": database, "restarted": restarted}[phase]()
+     "upgrade-oidc-only": upgrade_oidc_only, "first": first, "database": database, "restarted": restarted}[phase]()
     print(f"==> {phase}: {PASSED} passed, {FAILED} failed", flush=True)
     return 1 if FAILED else 0
 
