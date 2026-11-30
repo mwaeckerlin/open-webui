@@ -187,6 +187,34 @@ else
     _fail "vector_database_answers_in_a_thread" "$(_end "${THREADED}" 300) (exit 139 is a segmentation fault)"
 fi
 
+# the HTTP server of chromadb and its role authorization are not in the image;
+# the database in the process of Open WebUI works without them
+SERVERLESS=$(_python '
+import glob, importlib, os, threading, chromadb
+site = glob.glob("/opt/open-webui/venv/lib/python*/site-packages")[0]
+absent = [path for path in ("chromadb/server", "chromadb/app.py", "chromadb/auth/simple_rbac_authz")
+          if not os.path.exists(os.path.join(site, path))]
+refused = []
+for module in ("chromadb.server.fastapi", "chromadb.app", "chromadb.auth.simple_rbac_authz"):
+    try:
+        importlib.import_module(module)
+    except ImportError:
+        refused.append(module)
+found = []
+def query():
+    collection = chromadb.PersistentClient(path="/tmp/serverless").create_collection("serverless")
+    collection.add(ids=["a", "b"], embeddings=[[1.0, 0.0], [0.0, 1.0]], documents=["first", "second"])
+    found.extend(collection.query(query_embeddings=[[0.9, 0.1]], n_results=1)["documents"][0])
+thread = threading.Thread(target=query)
+thread.start()
+thread.join()
+print(len(absent), len(refused), found)')
+if [[ "${SERVERLESS}" == *"3 3 ['first']" ]]; then
+    _pass "chromadb_without_its_server_answers_in_the_process"
+else
+    _fail "chromadb_without_its_server_answers_in_the_process" "absent, refused, found: $(_end "${SERVERLESS}" 300)"
+fi
+
 # every shared library below the venv, the Python of the image and /usr/lib
 # loads with the libraries the image holds
 LIBRARIES=$(_python '

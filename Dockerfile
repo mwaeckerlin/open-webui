@@ -106,6 +106,12 @@ COPY --from=source /manifests/python-version /tmp/manifests/python-version
 RUN uv venv --python "$(cat /tmp/manifests/python-version)" /opt/open-webui/venv
 # tkinter needs Tcl and Tk, which the image does not carry; nothing imports it
 RUN rm -f /opt/open-webui/python/*/lib/python*/lib-dynload/_tkinter*.so
+# The CPython of uv for aarch64 musl was built with clang and names the clang
+# option --rtlib=compiler-rt in its compiler flags; the g++ of Alpine refuses
+# it when a package builds from source (google-re2 on arm64), so the flags the
+# packages read leave it out. On x86_64 the flags do not contain it.
+RUN sed -i 's/ *--rtlib=compiler-rt//g' /opt/open-webui/python/*/lib/python*/_sysconfigdata_*.py \
+    && ! grep -q -e '--rtlib=compiler-rt' /opt/open-webui/python/*/lib/python*/_sysconfigdata_*.py
 COPY --from=source /src/backend/requirements.lock /tmp/manifests/requirements.lock
 COPY bin/lock-without.py /opt/build/lock-without.py
 RUN /opt/open-webui/venv/bin/python /opt/build/lock-without.py /tmp/manifests/requirements.lock /tmp/manifests/requirements-musl.lock ${LEFT_OUT_PACKAGES}
@@ -139,6 +145,14 @@ RUN status=0; uv pip check > /tmp/pip-check.txt 2>&1 || status=$?; \
     grep -v -E -e "${left_out}" -e '^(Using Python .* environment at: |Checked [0-9]+ packages? in |Found [0-9]+ incompatibilit|All installed packages are compatible)' /tmp/pip-check.txt > /tmp/pip-problems.txt; \
     if test -s /tmp/pip-problems.txt; then echo "**** requirements not met:"; cat /tmp/pip-problems.txt; exit 1; fi; \
     if test "${status}" -ne 0 && ! grep -q -E "${left_out}" /tmp/pip-check.txt; then echo "**** uv pip check failed with ${status} and named no left-out requirement"; exit 1; fi
+# chromadb serves its HTTP API from chromadb/server and chromadb/app.py and
+# authorizes it with chromadb/auth/simple_rbac_authz. Open WebUI opens the
+# database in its own process and imports none of them, so the image leaves
+# them out, and with them the code of the advisories of the chromadb server;
+# a release that moves them stops the build here.
+RUN chroma="$(echo /opt/open-webui/venv/lib/python*/site-packages/chromadb)" \
+    && test -d "${chroma}/server" && test -f "${chroma}/app.py" && test -d "${chroma}/auth/simple_rbac_authz" \
+    && rm -rf "${chroma}/server" "${chroma}/app.py" "${chroma}/auth/simple_rbac_authz"
 # unstructured reads rst, epub, odt and other formats with the spaCy model it
 # names itself, and downloads it at the first document unless it is installed;
 # the image installs that wheel with the hash unstructured checks

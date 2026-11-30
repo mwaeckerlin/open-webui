@@ -1,5 +1,10 @@
 # Changelog
 
+- 2026-11-30 **1.0.2**
+    - The image builds for arm64 again: the packages that compile from source no longer receive a compiler option of clang that Alpine's compiler refuses
+    - The image carries filelock 4.3.2 with unstructured 0.27.38, which closes the 13 published filelock advisories; documents read as before
+    - The image leaves out the HTTP server of the vector database chromadb and its role authorization, which Open WebUI never starts; the 4 chromadb advisories, which have no fixed release, concern only that server
+
 - 2026-11-30 **1.0.1**
     - LiteLLM embeds the documents and transcribes the speech input, with the embedding model `text-embedding-3-small` and the speech model `whisper-1` unless the operator names others; the image carries no local model and no PyTorch any more and shrinks from 3.78GB to 1.87GB
     - The image runs on Alpine and musl without a shell, with the same user and group numbers as before
