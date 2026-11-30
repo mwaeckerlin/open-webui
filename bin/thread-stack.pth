@@ -1,0 +1,1 @@
+import os, threading; threading.stack_size(int(os.environ.get("PYTHON_THREAD_STACK_SIZE") or 8388608))

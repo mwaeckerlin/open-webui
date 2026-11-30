@@ -1,11 +1,13 @@
 """bin/start.py: secrets from files, the list of the variables of Open WebUI,
-the secret key in the data directory, the uvicorn command line and the health
-check."""
+the settings that cannot work in the image, the secret key in the data
+directory, the uvicorn command line, the reindex and the health check."""
 import http.server
 import importlib.util
+import json
 import os
 import pathlib
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -197,6 +199,34 @@ class SecretKey(Directory):
         self.assertIn(f"uid {os.getuid()}", str(stopped.exception))
 
 
+class LiteLLMForDocumentsAndSpeech(Directory):
+    LITELLM = {"OPENAI_API_BASE_URL": "http://litellm:4000/v1", "OPENAI_API_KEY": "the-litellm-key"}
+
+    def test_embeddings_and_speech_take_the_address_and_key_of_the_chat(self):
+        result = start.litellm_for_documents_and_speech(dict(self.LITELLM))
+        self.assertEqual(result, {**self.LITELLM,
+                                  "RAG_OPENAI_API_BASE_URL": "http://litellm:4000/v1", "RAG_OPENAI_API_KEY": "the-litellm-key",
+                                  "AUDIO_STT_OPENAI_API_BASE_URL": "http://litellm:4000/v1",
+                                  "AUDIO_STT_OPENAI_API_KEY": "the-litellm-key"})
+
+    def test_a_setting_of_the_operator_wins(self):
+        result = start.litellm_for_documents_and_speech({**self.LITELLM, "RAG_OPENAI_API_BASE_URL": "http://other:4000/v1",
+                                                         "AUDIO_STT_OPENAI_API_KEY": "the-speech-key"})
+        self.assertEqual(result["RAG_OPENAI_API_BASE_URL"], "http://other:4000/v1")
+        self.assertEqual(result["RAG_OPENAI_API_KEY"], "the-litellm-key")
+        self.assertEqual(result["AUDIO_STT_OPENAI_API_KEY"], "the-speech-key")
+
+    def test_a_key_file_of_the_operator_wins(self):
+        environment = start.secrets_from_files({**self.LITELLM, "RAG_OPENAI_API_KEY_FILE": self.secret("rag", "the-rag-key")},
+                                               VARIABLES | {"RAG_OPENAI_API_KEY"})
+        result = start.litellm_for_documents_and_speech(environment)
+        self.assertEqual(result["RAG_OPENAI_API_KEY"], "the-rag-key")
+        self.assertEqual(result["AUDIO_STT_OPENAI_API_KEY"], "the-litellm-key")
+
+    def test_nothing_is_set_without_a_setting_of_the_chat(self):
+        self.assertEqual(start.litellm_for_documents_and_speech({}), {})
+
+
 class Command(unittest.TestCase):
     def test_upstream_defaults_on_the_fixed_port(self):
         line = start.command({})
@@ -209,6 +239,175 @@ class Command(unittest.TestCase):
                               "UVICORN_WS_PER_MESSAGE_DEFLATE": "false"}, ["--log-level", "debug"])
         self.assertEqual(line[8:], ["--forwarded-allow-ips", "10.0.0.0/8", "--workers", "2",
                                     "--ws-per-message-deflate", "false", "--log-level", "debug"])
+
+
+class UnusableSettings(unittest.TestCase):
+    def stops(self, environment, *expected):
+        with self.assertRaises(SystemExit) as stop:
+            start.check_settings(environment)
+        for text in expected:
+            self.assertIn(text, str(stop.exception))
+
+    def test_the_settings_of_the_image_start(self):
+        environment = {"RAG_EMBEDDING_ENGINE": "openai", "RAG_EMBEDDING_MODEL": "text-embedding-3-small",
+                       "AUDIO_STT_ENGINE": "openai", "PDF_EXTRACT_IMAGES": "false", "PYTHON_THREAD_STACK_SIZE": "8388608"}
+        self.assertEqual(start.check_settings(dict(environment)), environment)
+
+    def test_a_model_name_of_hugging_face_is_a_name_litellm_may_offer(self):
+        environment = {"RAG_EMBEDDING_MODEL": "sentence-transformers/all-MiniLM-L6-v2"}
+        self.assertEqual(start.check_settings(dict(environment)), environment)
+
+    def test_the_local_engines_stop_the_start(self):
+        self.stops({"RAG_EMBEDDING_ENGINE": ""}, "RAG_EMBEDDING_ENGINE", "openai")
+        self.stops({"AUDIO_STT_ENGINE": ""}, "AUDIO_STT_ENGINE", "openai")
+
+    def test_text_in_pdf_images_without_tika_stops_the_start(self):
+        self.stops({"PDF_EXTRACT_IMAGES": "True", "CONTENT_EXTRACTION_ENGINE": ""},
+                   "PDF_EXTRACT_IMAGES=true", "CONTENT_EXTRACTION_ENGINE=tika", "PDF_EXTRACT_IMAGES=false")
+
+    def test_text_in_pdf_images_with_tika_starts(self):
+        environment = {"PDF_EXTRACT_IMAGES": "true", "CONTENT_EXTRACTION_ENGINE": "tika"}
+        self.assertEqual(start.check_settings(dict(environment)), environment)
+
+    def test_a_setting_of_the_local_models_of_1_0_0_starts_with_a_warning(self):
+        environment = {"WHISPER_MODEL": "base", "AUXILIARY_EMBEDDING_MODEL": "TaylorAI/bge-micro-v2",
+                       "WHISPER_MODEL_DIR": "/opt/whisper"}
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(start.check_settings(dict(environment)), environment)
+        warnings = " ".join(str(line) for line in printed.call_args_list)
+        for text in ("warning: WHISPER_MODEL=base has no effect", "AUDIO_STT_MODEL",
+                     "warning: AUXILIARY_EMBEDDING_MODEL=TaylorAI/bge-micro-v2", "warning: WHISPER_MODEL_DIR=/opt/whisper"):
+            self.assertIn(text, warnings)
+
+    def test_a_thread_stack_python_refuses_stops_the_start(self):
+        for value in ("8M", "16384", "-1", "8388608.5"):
+            self.stops({"PYTHON_THREAD_STACK_SIZE": value}, f"PYTHON_THREAD_STACK_SIZE={value}", "8388608")
+
+    def test_every_problem_is_named_at_once(self):
+        self.stops({"PYTHON_THREAD_STACK_SIZE": "8M", "AUDIO_STT_ENGINE": ""},
+                   "PYTHON_THREAD_STACK_SIZE=8M", "AUDIO_STT_ENGINE")
+
+
+class Reindex(unittest.TestCase):
+    """--reindex against a stand-in for Open WebUI that records each request,
+    with the accounts and files of the database given directly."""
+
+    HEADER = {"WEBUI_AUTH_TRUSTED_EMAIL_HEADER": "X-authentik-email"}
+
+    def serve(self, files=(("f1", "harbour text"), ("f2", ""), ("f3", "river text")), broken=()):
+        calls = []
+        stored = dict(files)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                calls.append(("GET", self.path, self.headers.get("X-authentik-email"), self.headers.get("Authorization")))
+                identifier = self.path.split("/")[4]
+                if identifier in broken:
+                    return self.answer(200, b"<html>no JSON")
+                return self.answer(200, {"content": stored[identifier]})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"null")
+                calls.append(("POST", self.path, self.headers.get("X-authentik-email"), body))
+                if self.path == "/api/v1/auths/signin":
+                    return self.answer(200, {"token": "t0ken", "role": "admin"})
+                if self.path.endswith("/data/content/update") and "fail" in body["content"]:
+                    return self.answer(500, {"detail": "Failed to process indexed text."})
+                return self.answer(200, True)
+
+            def log_message(self, *arguments):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", calls, list(stored)
+
+    def test_knowledge_memories_and_every_file_of_every_user_are_embedded_again(self):
+        base, calls, files = self.serve()
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(start.reindex("Admin@Example.com", self.HEADER, base, lambda email: ("admin", files)), 0)
+        posts = [(path, body) for method, path, _, body in calls if method == "POST"]
+        self.assertEqual(posts, [
+            ("/api/v1/auths/signin", {"email": "", "password": ""}),
+            ("/api/v1/knowledge/reindex", None),
+            ("/api/v1/knowledge/metadata/reindex", None),
+            ("/api/v1/memories/reindex", None),
+            ("/api/v1/files/f1/data/content/update", {"content": "harbour text"}),
+            ("/api/v1/files/f3/data/content/update", {"content": "river text"}),
+        ])
+        self.assertTrue(all(email == "Admin@Example.com" for _, _, email, _ in calls))
+        self.assertIn("2 of 3 files embedded again, 1 without text, 0 failed", str(printed.call_args_list))
+
+    def test_a_file_that_fails_is_named_and_the_others_go_on(self):
+        base, calls, files = self.serve(files=(("f1", "fail"), ("f2", "river text"), ("f3", "x")), broken=("f3",))
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(start.reindex("admin@example.com", self.HEADER, base, lambda email: ("admin", files)), 1)
+        self.assertIn(("POST", "/api/v1/files/f2/data/content/update", "admin@example.com", {"content": "river text"}),
+                      calls)
+        lines = str(printed.call_args_list)
+        self.assertIn("1 of 3 files embedded again, 0 without text, 2 failed", lines)
+        self.assertIn("file f1: POST /api/v1/files/f1/data/content/update answered 500", lines)
+        self.assertIn("file f3:", lines)
+        self.assertIn("run --reindex again", lines)
+
+    def test_an_open_webui_that_does_not_answer_ends_in_a_message(self):
+        with self.assertRaises(SystemExit) as stop:
+            start.reindex("admin@example.com", self.HEADER, "http://127.0.0.1:9", lambda email: ("admin", ["f1"]))
+        self.assertIn("run it again", str(stop.exception))
+
+    def test_an_unknown_address_stops_it_before_any_sign_in(self):
+        base, calls, _ = self.serve()
+        with self.assertRaises(SystemExit) as stop:
+            start.reindex("nobody@example.com", self.HEADER, base, lambda email: (None, ["f1"]))
+        self.assertIn("no account has the e-mail address nobody@example.com", str(stop.exception))
+        self.assertEqual(calls, [])
+
+    def test_a_user_who_is_no_administrator_stops_it_before_any_sign_in(self):
+        base, calls, _ = self.serve()
+        with self.assertRaises(SystemExit) as stop:
+            start.reindex("user@example.com", self.HEADER, base, lambda email: ("user", ["f1"]))
+        self.assertIn("user@example.com is no administrator", str(stop.exception))
+        self.assertEqual(calls, [])
+
+    def test_without_the_trusted_header_it_stops_and_names_the_variable(self):
+        with self.assertRaises(SystemExit) as stop:
+            start.reindex("admin@example.com", {}, "http://127.0.0.1:9", lambda email: ("admin", []))
+        self.assertIn("WEBUI_AUTH_TRUSTED_EMAIL_HEADER", str(stop.exception))
+
+    def test_the_records_come_from_the_models_of_open_webui(self):
+        # a stand-in for the package open_webui with its user and file models
+        backend = tempfile.TemporaryDirectory()
+        self.addCleanup(backend.cleanup)
+        models = pathlib.Path(backend.name, "open_webui", "models")
+        models.mkdir(parents=True)
+        (models.parent / "__init__.py").write_text("")
+        (models / "__init__.py").write_text("")
+        (models / "users.py").write_text(
+            "class User:\n    role = 'admin'\n"
+            "class Table:\n"
+            "    async def get_user_by_email(self, email):\n"
+            "        return User() if email == 'admin@example.com' else None\n"
+            "Users = Table()\n")
+        (models / "files.py").write_text(
+            "class File:\n    def __init__(self, id):\n        self.id = id\n"
+            "class Table:\n"
+            "    async def get_files(self):\n"
+            "        return [File('of-the-admin'), File('of-a-role-user')]\n"
+            "Files = Table()\n")
+        self.addCleanup(lambda: [sys.modules.pop(name, None) for name in list(sys.modules) if name.startswith("open_webui")])
+        self.addCleanup(lambda: sys.path.remove(backend.name) if backend.name in sys.path else None)
+        self.assertEqual(start.stored_records("Admin@Example.com", backend.name), ("admin", ["of-the-admin", "of-a-role-user"]))
+        self.assertEqual(start.stored_records("nobody@example.com", backend.name)[0], None)
 
 
 class Health(unittest.TestCase):

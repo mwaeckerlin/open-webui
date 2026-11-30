@@ -4,10 +4,14 @@
 # reaches it directly signs in as anybody with the header.
 services:
   open-webui:
-    image: mwaeckerlin/open-webui
+    # the tests build and test the tag test, so a local test run never
+    # replaces the published latest on its machine
+    image: mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
     build:
       context: .
       target: open-webui
+      args:
+        OPEN_WEBUI_SOURCE: ${OPEN_WEBUI_SOURCE:-}
     user: "100:1000"
     # shared-access: a numeric user gets no supplementary group of the image
     group_add:
@@ -25,10 +29,33 @@ services:
       OPENAI_API_KEY_FILE: /run/secrets/open_webui_litellm_key
       WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-authentik-email
       WEBUI_AUTH_TRUSTED_NAME_HEADER: X-authentik-name
+      # text recognition in the images of PDF documents through Tika, with
+      # the profile tika: CONTENT_EXTRACTION_ENGINE=tika, PDF_EXTRACT_IMAGES=true
+      CONTENT_EXTRACTION_ENGINE: ${CONTENT_EXTRACTION_ENGINE:-}
+      PDF_EXTRACT_IMAGES: ${PDF_EXTRACT_IMAGES:-false}
+      TIKA_SERVER_URL: http://tika:9998
+      TIKA_SERVER_VERSION: "4"
     secrets:
       - open_webui_litellm_key
     volumes:
       - data:/data
+
+  # Apache Tika with Tesseract, started only with COMPOSE_PROFILES=tika
+  tika:
+    image: apache/tika:latest-full
+    profiles:
+      - tika
+    user: "35002:35002"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9998/version"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 10
 
 secrets:
   open_webui_litellm_key:

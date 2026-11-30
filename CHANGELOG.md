@@ -1,5 +1,16 @@
 # Changelog
 
+- 2026-11-30 **1.0.1**
+    - LiteLLM embeds the documents and transcribes the speech input, with the embedding model `text-embedding-3-small` and the speech model `whisper-1` unless the operator names others; the image carries no local model and no PyTorch any more and shrinks from 3.78GB to 1.87GB
+    - The image runs on Alpine and musl without a shell, with the same user and group numbers as before
+    - Upgrade: the knowledge bases, the memories and the files attached to chats of version 1.0.0 are found again once the operator runs `start.py --reindex` with the e-mail address of an administrator in the container, which embeds all of them anew through LiteLLM
+    - Removed with the local models: the build arguments `RAG_EMBEDDING_MODEL`, `AUXILIARY_EMBEDDING_MODEL` and `WHISPER_MODEL`, and the variables `AUXILIARY_EMBEDDING_MODEL`, `WHISPER_MODEL` and `WHISPER_MODEL_DIR`; `RAG_EMBEDDING_MODEL` names the embedding model of LiteLLM. A setting that cannot work any more stops the start with a message that names it and what to set instead; a setting without effect gives a warning
+    - Left out with the local models: the local engines of the admin panel and reranking with a local model
+    - The leaderboard of the models lists the ratings without weighting them by topic, also for a search by topic
+    - The text in the images of scanned PDF documents is read by the optional Apache Tika with Tesseract, which the stack starts on request
+    - Packages with published vulnerabilities are raised to their fixed versions, in the backend and in the frontend, each pinned with its hashes or its SHA-512; the tests audit the packages of the image and accept only the documented advisories
+    - A missing embedding or speech model, and a LiteLLM that does not answer, end in a message on the page
+
 - 2026-11-27 **1.0.0**
     - Open WebUI from its latest release, with LiteLLM as the only model backend, as one container without shell or package manager, running as an unprivileged user without capabilities, with all its state in one volume
     - Users sign in through the e-mail and name headers of Authentik and get the role `user` without waiting for an administrator; they see a model once an administrator granted it, or every model when the operator switches the access control of the models off

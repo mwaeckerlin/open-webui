@@ -1,44 +1,104 @@
 # End-to-end stack of tests/run-e2e.sh, which names the compose project after
 # the checkout. The network is internal: open-webui reaches nothing outside
-# the stack, which proves that it starts, serves the page and chats without
-# downloading anything. The stand-in answers in place of LiteLLM. The keys
-# are test values of this stack only.
+# the stack, which proves that it starts, serves the page, chats, embeds and
+# transcribes without downloading anything. LiteLLM stands between Open WebUI
+# and the model servers: the stand-in for the chat model, llama.cpp with an
+# embedding model and whisper.cpp with a speech model. The keys are test
+# values of this stack only.
 
 # the machine queue attributes the containers to the run that started them
 x-labels: &labels
   claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
 
+# the settings and the hardening of docker-compose.yml
+x-open-webui: &open-webui
+  image: mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
+  labels: *labels
+  user: "100:1000"
+  group_add:
+    - "500"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  init: true
+  secrets:
+    - litellm_key_a
+    - litellm_key_b
+  networks:
+    - e2e
+
+x-open-webui-environment: &open-webui-environment
+  WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-authentik-email
+  WEBUI_AUTH_TRUSTED_NAME_HEADER: X-authentik-name
+  DEFAULT_MODELS: stand-in-model
+  # the search of the chat files takes the nearest chunks of each file in the
+  # order the files were attached and keeps the first RAG_TOP_K of them
+  # (backend/open_webui/tools/builtin.py line 2908); with three, the chunk of
+  # each test document reaches the model with its score
+  RAG_TOP_K: "3"
+  # Open WebUI hands a chat file of up to 50000 characters to the model whole,
+  # without embedding the question; with 0 the small test documents go
+  # through the search of the vector database, as a large document does
+  RAG_FULL_TEXT_THRESHOLD: "0"
+  # Tika as in docker-compose.yml; the browser test switches the extraction
+  # engine to it for the text in the images of a PDF document
+  TIKA_SERVER_URL: http://tika:9998
+  TIKA_SERVER_VERSION: "4"
+
 services:
-  # the settings and the hardening of docker-compose.yml
   open-webui:
-    image: mwaeckerlin/open-webui
-    labels: *labels
-    user: "100:1000"
-    group_add:
-      - "500"
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    init: true
+    <<: *open-webui
     environment:
+      <<: *open-webui-environment
       # the restart phase switches to the second key and the second address
-      OPENAI_API_BASE_URL: ${E2E_OPENAI_URL:-http://stand-in:8000/v1}
+      OPENAI_API_BASE_URL: ${E2E_OPENAI_URL:-http://litellm:4000/v1}
       OPENAI_API_KEY_FILE: /run/secrets/${E2E_KEY_SECRET:-litellm_key_a}
-      WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-authentik-email
-      WEBUI_AUTH_TRUSTED_NAME_HEADER: X-authentik-name
       # the first phase runs with the image default false; the restart phase
       # sets true, as a deployment does that shows every model to every user,
       # so the role user of Chromium can chat
       BYPASS_MODEL_ACCESS_CONTROL: ${E2E_BYPASS_MODEL_ACCESS_CONTROL:-false}
-      DEFAULT_MODELS: stand-in-model
-    secrets:
-      - litellm_key_a
-      - litellm_key_b
     volumes:
       - data:/data
+
+  # the release before this one, with its local embedding model, builds the
+  # knowledge base the upgrade phase reindexes
+  previous:
+    <<: *open-webui
+    image: ${E2E_PREVIOUS_IMAGE:?tests/run-e2e.sh names the previous release}
+    environment:
+      <<: *open-webui-environment
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY_FILE: /run/secrets/litellm_key_a
+    volumes:
+      - upgrade:/data
+
+  # this release on the volume of the previous one; the administrator lists
+  # only his own files, so the reindex has to reach the files of the role user
+  # another way
+  upgraded:
+    <<: *open-webui
+    environment:
+      <<: *open-webui-environment
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY_FILE: /run/secrets/litellm_key_a
+      BYPASS_ADMIN_ACCESS_CONTROL: "false"
+    volumes:
+      - upgrade:/data
+
+  # LiteLLM answers under the address and with the key of the phase: the
+  # restart phase recreates it as litellm-b with the second key, so the first
+  # address no longer resolves and the first key is refused
+  proxy:
+    build: litellm
+    image: mwaeckerlin/open-webui-e2e-litellm
+    labels: *labels
+    environment:
+      LITELLM_MASTER_KEY: ${E2E_LITELLM_MASTER_KEY:-}
     networks:
-      - e2e
+      e2e:
+        aliases:
+          - ${E2E_LITELLM_HOST:-litellm}
 
   stand-in:
     image: mwaeckerlin/open-webui-e2e-check
@@ -47,16 +107,58 @@ services:
     healthcheck:
       disable: true
     networks:
-      e2e:
-        aliases:
-          - stand-in-b
+      - e2e
+
+  embedding:
+    build: embedding
+    image: mwaeckerlin/open-webui-e2e-embedding
+    labels: *labels
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - e2e
+
+  whisper:
+    build: whisper
+    image: mwaeckerlin/open-webui-e2e-whisper
+    labels: *labels
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - e2e
+
+  # the Tika of docker-compose.yml, with Tesseract
+  tika:
+    image: apache/tika:latest-full
+    labels: *labels
+    user: "35002:35002"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9998/version"]
+      interval: 5s
+      timeout: 5s
+      start_period: 60s
+      retries: 30
+    networks:
+      - e2e
 
   check:
-    build: .
+    build:
+      context: .
+      args:
+        OPEN_WEBUI_IMAGE: mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
     image: mwaeckerlin/open-webui-e2e-check
     labels: *labels
     environment:
-      OPEN_WEBUI_URL: http://open-webui:8080
+      OPEN_WEBUI_URL: ${E2E_CHECK_URL:-http://open-webui:8080}
+      LITELLM_URL: http://${E2E_LITELLM_HOST:-litellm}:4000
       STAND_IN_URL: http://stand-in:8000
       E2E_LITELLM_KEY_A: ${E2E_LITELLM_KEY_A:-}
       E2E_LITELLM_KEY_B: ${E2E_LITELLM_KEY_B:-}
@@ -68,15 +170,24 @@ services:
     networks:
       - e2e
 
-  # Chromium with the headers of Authentik's forwardAuth middleware
+  # Chromium with the headers of Authentik's forwardAuth middleware and the
+  # speech sample as its microphone
   browser:
-    build: browser
+    build:
+      context: .
+      dockerfile: browser/Dockerfile
+      args:
+        OPEN_WEBUI_IMAGE: mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
     image: mwaeckerlin/open-webui-e2e-browser
     labels: *labels
+    # Chromium opens Open WebUI as localhost, a secure context, as a browser
+    # does behind the HTTPS of a deployment; without one the page has no
+    # microphone (navigator.mediaDevices)
+    network_mode: service:open-webui
     environment:
-      OPEN_WEBUI_URL: http://open-webui:8080
-    networks:
-      - e2e
+      OPEN_WEBUI_URL: http://localhost:8080
+      STAND_IN_URL: http://stand-in:8000
+      E2E_BROWSER_MARKERS: ${E2E_BROWSER_MARKERS:-not litellm_down}
 
 secrets:
   litellm_key_a:
@@ -86,6 +197,7 @@ secrets:
 
 volumes:
   data:
+  upgrade:
 
 networks:
   e2e:

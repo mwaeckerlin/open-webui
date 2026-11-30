@@ -1,20 +1,73 @@
-"""Stand-in for LiteLLM in the end-to-end stack (tests/run-e2e.sh).
+"""Stand-in for the chat model behind LiteLLM in the end-to-end stack
+(tests/run-e2e.sh).
 
 An OpenAI-compatible server of the test stack: it answers /v1/models and
 /v1/chat/completions, streamed and not, and records the path, the host and
-the Authorization header of every request, which GET /e2e/requests returns.
-It is the outermost foreign boundary of the stack; everything inside Open
-WebUI runs unchanged.
+the Authorization header of every request, which GET /e2e/requests returns,
+beside the calls LiteLLM reports to POST /e2e/record.
+
+It answers the way a model with tool calling does for documents: when Open
+WebUI offers the tool query_chat_files, which it offers for the files
+attached to a chat, the stand-in calls it with the question; it answers with
+the chunk of the result with the highest score, or with the sources Open WebUI
+put into the context itself, so the answer shows which document the
+retrieval ranked first. Every other chat gets the fixed answer. The chat provider of a
+deployment is external, so the stand-in is the outermost foreign boundary
+of the stack.
 """
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "stand-in-model"
 ANSWER = "The stand-in model answers 4711."
+READ = "The stand-in model read: "
+TOOL = "query_chat_files"
+SOURCE = re.compile(r"<source\b[^>]*>(.*?)</source>", re.S)
+# Open WebUI puts the list of the chat files before the text of the user
+# (backend/open_webui/utils/middleware.py line 1509); a model searches with
+# the question alone
+ATTACHED_FILES = re.compile(r"<attached_files>.*?</attached_files>", re.S)
 RECORDED = []
 LOCK = threading.Lock()
+
+
+def text_of(message):
+    content = message.get("content") or ""
+    if isinstance(content, list):
+        return " ".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return str(content)
+
+
+def best_chunk(result):
+    """The chunk with the highest score of the result of query_chat_files, a
+    JSON list of chunks with content, source and score ("distance", higher
+    is nearer) before the instructions Open WebUI appends; the whole text when
+    the result holds no such list."""
+    try:
+        chunks, _ = json.JSONDecoder().raw_decode(result.strip())
+        best = max(chunks, key=lambda chunk: chunk["distance"])
+        return f'{best["content"]} ({best["source"]})'
+    except (ValueError, TypeError, KeyError):
+        return result
+
+
+def answer(body):
+    """A tool call, or the text the answer carries: the nearest chunk of the
+    result of the tool, the sources of the context, or the fixed answer."""
+    messages = body.get("messages") or []
+    if messages and messages[-1].get("role") == "tool":
+        return {"content": READ + " ".join(best_chunk(text_of(messages[-1])).split())}
+    offered = [tool.get("function", {}).get("name") for tool in body.get("tools") or []]
+    if TOOL in offered:
+        question = next((text_of(message) for message in reversed(messages) if message.get("role") == "user"), "")
+        question = ATTACHED_FILES.sub("", question).strip()
+        return {"tool_call": {"id": "call_e2e", "type": "function",
+                              "function": {"name": TOOL, "arguments": json.dumps({"query": question})}}}
+    sources = [" ".join(found.split()) for message in messages for found in SOURCE.findall(text_of(message))]
+    return {"content": READ + " | ".join(sources) if sources else ANSWER}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -47,26 +100,38 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": {"message": f"no route {self.path}"}})
 
     def do_POST(self):
-        self.record()
         length = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
             return self.reply(400, {"error": {"message": "the body is no JSON"}})
+        # a call LiteLLM reports through its callback (tests/e2e/litellm/record.py)
+        if self.path == "/e2e/record":
+            with LOCK:
+                RECORDED.append(body)
+            return self.reply(200, {"recorded": True})
+        self.record()
         if not self.path.rstrip("/").endswith("/chat/completions"):
             return self.reply(404, {"error": {"message": f"no route {self.path}"}})
         created = int(time.time())
+        result = answer(body)
+        call = result.get("tool_call")
+        finish = "tool_calls" if call else "stop"
         if not body.get("stream"):
+            message = {"role": "assistant", "content": None, "tool_calls": [call]} if call else \
+                {"role": "assistant", "content": result["content"]}
             return self.reply(200, {
                 "id": "chatcmpl-e2e", "object": "chat.completion", "created": created, "model": MODEL,
-                "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": ANSWER}}],
+                "choices": [{"index": 0, "finish_reason": finish, "message": message}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
-        chunks = [{"role": "assistant", "content": ""}, {"content": ANSWER}]
+        if call:
+            chunks = [{"role": "assistant", "content": None, "tool_calls": [{"index": 0, **call}]}]
+        else:
+            chunks = [{"role": "assistant", "content": ""}, {"content": result["content"]}]
         events = [{"id": "chatcmpl-e2e", "object": "chat.completion.chunk", "created": created, "model": MODEL,
                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}]} for delta in chunks]
         events.append({"id": "chatcmpl-e2e", "object": "chat.completion.chunk", "created": created, "model": MODEL,
-                       "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                       "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
         data = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events) + b"data: [DONE]\n\n"
         return self.reply(200, data, "text/event-stream")
 

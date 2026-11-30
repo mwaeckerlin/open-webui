@@ -71,6 +71,22 @@ else
     _pass "no_skipped_tests"
 fi
 
+# every security workaround names its review date, and the date has not passed
+TODAY=$(date +%Y-%m-%d)
+# a marker opens its line or follows only the comment sign; prose that names it does not count
+EXPIRED=$(git grep -h -E '^[[:space:]#/*]*SECURITY-WORKAROUND:' -- . ':!tests/docs-contract.sh' | python3 -c '
+import re, sys
+today = sys.argv[1]
+for line in sys.stdin:
+    found = re.search(r"review (\d{4}-\d{2}-\d{2})", line)
+    if not found or found.group(1) < today:
+        print(line.strip()[:160])' "${TODAY}")
+if [[ -n "${EXPIRED}" ]]; then
+    _fail "security_workarounds_before_their_review_date" "review the workaround, its date passed or is missing: ${EXPIRED}"
+else
+    _pass "security_workarounds_before_their_review_date"
+fi
+
 echo ""
 echo "==> Docs contract results: ${PASS} passed, ${FAIL} failed"
 if [[ ${FAIL} -gt 0 ]]; then

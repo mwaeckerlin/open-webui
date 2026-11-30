@@ -1,21 +1,23 @@
-# Ubuntu and not the Alpine very-base: PyTorch, onnxruntime and ctranslate2,
-# which the local embedding and speech models need, exist for glibc only, so
-# the backend builds on mwaeckerlin/ubuntu-very-base and runs on
-# mwaeckerlin/ubuntu-scratch.
+# Alpine and musl: embeddings and speech to text come from LiteLLM, so the
+# image carries no PyTorch, no local model and no glibc-only wheel. The backend
+# builds on mwaeckerlin/python-build and runs on mwaeckerlin/scratch.
 
-# the models baked into the image, the defaults of upstream's own image
-ARG RAG_EMBEDDING_MODEL="sentence-transformers/all-MiniLM-L6-v2"
-ARG AUXILIARY_EMBEDDING_MODEL="TaylorAI/bge-micro-v2"
-ARG WHISPER_MODEL="base"
 ARG TIKTOKEN_ENCODING_NAME="cl100k_base"
+# the tokenizer of the text splitter «Token (Transformers)»
+ARG RAG_TOKENIZER_MODEL="sentence-transformers/all-MiniLM-L6-v2"
+# Left out of upstream's lock file, with every package the lock lists only for
+# them: the local models (PyTorch is not in the lock), the OCR of images in
+# PDF documents, the Playwright web loader, and numba, which only the PDF
+# layout analysis of unstructured imports; Open WebUI calls neither.
+ARG LEFT_OUT_PACKAGES="sentence-transformers faster-whisper onnxruntime accelerate colbert-ai av rapidocr opencv-python-headless playwright numba"
 
 #### source: the latest upstream release ####
-FROM mwaeckerlin/ubuntu-very-base AS source
-RUN apt-get update && $PKG_INSTALL ca-certificates curl
+FROM mwaeckerlin/very-base AS source
+RUN $PKG_INSTALL ca-certificates curl
 # The release redirect names the latest tag; the archive of that tag is one
 # download that is repeated when it breaks.
 RUN latest="$(curl -fsSI --retry 10 --retry-all-errors --retry-delay 10 https://github.com/open-webui/open-webui/releases/latest \
-        | sed -n 's|^location:.*/tag/\([^[:space:]]*\).*|\1|Ip')" \
+        | tr -d '\r' | sed -n 's|^[Ll]ocation:.*/tag/\([^[:space:]]*\).*|\1|p')" \
     && test -n "${latest}" \
     && echo "**** Open WebUI latest release: ${latest}" \
     && curl -fL --retry 10 --retry-all-errors --retry-delay 10 --connect-timeout 30 \
@@ -26,12 +28,21 @@ RUN latest="$(curl -fsSI --retry 10 --retry-all-errors --retry-delay 10 https://
     && echo "${latest}" > /manifests/release
 RUN test -f /src/package.json && test -f /src/package-lock.json && test -f /src/backend/requirements.lock \
     && test -f /src/backend/open_webui/main.py
-# PyTorch for the CPU, with the constraint of upstream's Dockerfile, which
-# installs it from the PyTorch index and keeps it out of its lock file
-RUN sed -n "s|.*pip3 install \(.*\) --index-url https://download.pytorch.org/whl/cpu.*|\1|p" /src/Dockerfile \
-        | head -n 1 | tr -d "'" | tr ' ' '\n' > /manifests/torch.txt \
-    && grep -q '^torch' /manifests/torch.txt \
-    && cat /manifests/torch.txt
+# the Python version of upstream's own image, which its pyproject.toml allows
+RUN sed -n 's|^FROM python:\([0-9][0-9.]*\)-.*|\1|p' /src/Dockerfile | head -n 1 > /manifests/python-version \
+    && grep -qE '^3\.[0-9]+$' /manifests/python-version \
+    && cat /manifests/python-version
+# the files of security-downloads.txt below /downloads/<host>/<path>, each used
+# only when its SHA-256 (64 digits) or SHA-512 (128 digits) matches
+COPY security-downloads.txt /manifests/security-downloads.txt
+RUN grep -v -E '^(#|$)' /manifests/security-downloads.txt | while read -r url sum; do \
+         file="/downloads/${url#https://}" \
+         && case "${#sum}" in 64) check=sha256sum ;; 128) check=sha512sum ;; *) echo "no SHA-256 or SHA-512 for ${url}"; exit 1 ;; esac \
+         && install -d "${file%/*}" \
+         && curl -fsSL --retry 10 --retry-all-errors --retry-delay 10 -o "${file}" "${url}" \
+         && echo "${sum}  ${file}" | "${check}" -c - \
+         || exit 1; \
+       done
 
 #### frontend: the SvelteKit build with Pyodide and its wheels bundled ####
 FROM mwaeckerlin/nodejs-build AS frontend
@@ -40,10 +51,19 @@ FROM mwaeckerlin/nodejs-build AS frontend
 ENV ONNXRUNTIME_NODE_INSTALL_CUDA="skip" \
     CYPRESS_INSTALL_BINARY="0"
 COPY --from=source --chown=${BUILD_USER}:${BUILD_USER} /src/package.json /src/package-lock.json /src/.npmrc /app/
+# the packages raised above upstream's versions for a published vulnerability,
+# see security-overrides.in; npm install then resolves them into the lock, an
+# archive of security-downloads.txt from its checked file
+COPY --from=source --chown=${BUILD_USER}:${BUILD_USER} /downloads/cdn.sheetjs.com/ /tmp/downloads/cdn.sheetjs.com/
+COPY --chown=${BUILD_USER}:${BUILD_USER} security-overrides.json bin/package-overrides.js /tmp/manifests/
+RUN node /tmp/manifests/package-overrides.js package.json /tmp/manifests/security-overrides.json
 # --force as upstream: package.json allows Node.js up to 22 and .npmrc sets
 # engine-strict
 RUN --mount=type=cache,target=/home/coder/.npm,uid=101,gid=1001 \
-    npm ci --force --fetch-timeout=1800000 --fetch-retries=10 --fetch-retry-mintimeout=10000
+    npm install --force --fetch-timeout=1800000 --fetch-retries=10 --fetch-retry-mintimeout=10000
+# the resolved manifests for the dependency audit of tests/audit.py, before the
+# source of upstream replaces them
+RUN install -d /tmp/resolved && cp package.json package-lock.json /tmp/resolved/
 COPY --from=source --chown=${BUILD_USER}:${BUILD_USER} /src/ /app/
 # upstream's build script sets a heap limit of 12GB; the build gets the limit
 # of this argument instead
@@ -61,15 +81,16 @@ RUN test -f build/index.html && test -f build/pyodide/pyodide-lock.json
 # the source maps serve debugging only
 RUN find build -name '*.map' -delete
 
-#### backend: Python, the packages of upstream's lock file and the models ####
-FROM mwaeckerlin/ubuntu-very-base AS backend
-ARG RAG_EMBEDDING_MODEL
-ARG AUXILIARY_EMBEDDING_MODEL
-ARG WHISPER_MODEL
+#### backend: Python, the packages of upstream's lock file, the tokenizers ####
+FROM mwaeckerlin/python-build AS backend
 ARG TIKTOKEN_ENCODING_NAME
-# ffmpeg converts speech input, pandoc reads rst, epub and odt documents
-RUN apt-get update && $PKG_INSTALL ca-certificates curl build-essential ffmpeg pandoc tzdata
-RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+ARG RAG_TOKENIZER_MODEL
+ARG LEFT_OUT_PACKAGES
+USER root
+# ffmpeg converts speech input, pandoc reads rst, epub and odt documents;
+# rustup, protoc, re2, abseil and pybind11 build the packages that publish no
+# wheel for musl
+RUN $PKG_INSTALL ca-certificates ffmpeg pandoc-cli libsndfile-dev tzdata uv rustup protoc protobuf-dev cmake re2-dev abseil-cpp-dev py3-pybind11-dev
 ENV UV_PYTHON_INSTALL_DIR="/opt/open-webui/python" \
     UV_CACHE_DIR="/root/.cache/uv" \
     VIRTUAL_ENV="/opt/open-webui/venv" \
@@ -80,35 +101,75 @@ ENV UV_PYTHON_INSTALL_DIR="/opt/open-webui/python" \
     UV_HTTP_RETRIES="10" \
     HF_HOME="/opt/open-webui/models/embedding" \
     SENTENCE_TRANSFORMERS_HOME="/opt/open-webui/models/embedding" \
-    WHISPER_MODEL_DIR="/opt/open-webui/models/whisper" \
     TIKTOKEN_CACHE_DIR="/opt/open-webui/models/tiktoken"
-RUN uv venv --python 3.12 /opt/open-webui/venv
-COPY --from=source /manifests/torch.txt /tmp/manifests/torch.txt
-RUN --mount=type=cache,target=/root/.cache/uv,uid=0,gid=0 \
-    uv pip install --index-url https://download.pytorch.org/whl/cpu -r /tmp/manifests/torch.txt
+COPY --from=source /manifests/python-version /tmp/manifests/python-version
+RUN uv venv --python "$(cat /tmp/manifests/python-version)" /opt/open-webui/venv
+# tkinter needs Tcl and Tk, which the image does not carry; nothing imports it
+RUN rm -f /opt/open-webui/python/*/lib/python*/lib-dynload/_tkinter*.so
 COPY --from=source /src/backend/requirements.lock /tmp/manifests/requirements.lock
+COPY bin/lock-without.py /opt/build/lock-without.py
+RUN /opt/open-webui/venv/bin/python /opt/build/lock-without.py /tmp/manifests/requirements.lock /tmp/manifests/requirements-musl.lock ${LEFT_OUT_PACKAGES}
+# chromadb builds its Rust code from source on musl; a newer rustc than the one
+# chroma names in the rust-toolchain.toml of the release in the lock stops on
+# the depth of its async functions, so that toolchain builds it
+ENV PATH="/root/.cargo/bin:${PATH}"
+RUN chroma="$(sed -n 's/^chromadb==\([^ ]*\).*/\1/p' /tmp/manifests/requirements-musl.lock)" \
+    && test -n "${chroma}" \
+    && toolchain="$(curl -fsSL --retry 10 --retry-all-errors --retry-delay 10 \
+         "https://raw.githubusercontent.com/chroma-core/chroma/${chroma}/rust-toolchain.toml" \
+         | sed -n 's/^channel *= *"\(.*\)".*/\1/p')" \
+    && test -n "${toolchain}" \
+    && echo "**** chromadb ${chroma} builds with Rust ${toolchain}" \
+    && rustup-init -y --no-modify-path --profile minimal --default-toolchain "${toolchain}"
 # uv warns when the lock file pins a yanked release (pypdfium2 5.15.1 at
 # v0.13.5); the lock file is upstream's and stays as it is
 RUN --mount=type=cache,target=/root/.cache/uv,uid=0,gid=0 \
-    uv pip install --no-deps --require-hashes -r /tmp/manifests/requirements.lock
-# the web loader Playwright downloads its browser at start; the image runs
-# without it
-RUN uv pip uninstall playwright
-# The models are part of the image: the container downloads nothing when it
-# starts. The public models need no token; without one the Hub warns about
-# rate limits, and transformers reports a weight of the embedding model that
-# the sentence task does not use, neither of which the build wants as output.
+    uv pip install --no-deps --require-hashes -r /tmp/manifests/requirements-musl.lock
+# the packages raised above the lock for a published vulnerability, pinned
+# with their hashes as security-overrides.in names them
+COPY security-overrides.txt /tmp/manifests/security-overrides.txt
+RUN --mount=type=cache,target=/root/.cache/uv,uid=0,gid=0 \
+    uv pip install --no-deps --require-hashes -r /tmp/manifests/security-overrides.txt
+# every requirement of an installed package is met, except the left-out ones:
+# each line of uv is a requirement of a left-out package or one of its summary
+# lines, and a failure of uv names at least one left-out requirement
+RUN status=0; uv pip check > /tmp/pip-check.txt 2>&1 || status=$?; \
+    cat /tmp/pip-check.txt; \
+    left_out="requires \`($(echo ${LEFT_OUT_PACKAGES} | tr ' ' '|'))[<>=!~;, \`]"; \
+    grep -v -E -e "${left_out}" -e '^(Using Python .* environment at: |Checked [0-9]+ packages? in |Found [0-9]+ incompatibilit|All installed packages are compatible)' /tmp/pip-check.txt > /tmp/pip-problems.txt; \
+    if test -s /tmp/pip-problems.txt; then echo "**** requirements not met:"; cat /tmp/pip-problems.txt; exit 1; fi; \
+    if test "${status}" -ne 0 && ! grep -q -E "${left_out}" /tmp/pip-check.txt; then echo "**** uv pip check failed with ${status} and named no left-out requirement"; exit 1; fi
+# unstructured reads rst, epub, odt and other formats with the spaCy model it
+# names itself, and downloads it at the first document unless it is installed;
+# the image installs that wheel with the hash unstructured checks
+RUN /opt/open-webui/venv/bin/python -c "\
+from unstructured.nlp import tokenize; \
+print(f'{tokenize._SPACY_MODEL_NAME} @ {tokenize._SPACY_MODEL_URL} --hash=sha256:{tokenize._SPACY_MODEL_SHA256}')" \
+      > /tmp/manifests/spacy-model.txt \
+    && cat /tmp/manifests/spacy-model.txt
+RUN --mount=type=cache,target=/root/.cache/uv,uid=0,gid=0 \
+    uv pip install --no-deps --require-hashes -r /tmp/manifests/spacy-model.txt
+# The tokenizers are part of the image: the container downloads nothing when
+# it starts. The public tokenizer needs no token; without one the Hub warns
+# about rate limits, which the build does not want as output.
 ENV HF_HUB_VERBOSITY="error" \
     HF_HUB_DISABLE_PROGRESS_BARS="1" \
     TRANSFORMERS_VERBOSITY="error"
-RUN /opt/open-webui/venv/bin/python -c "\
-from sentence_transformers import SentenceTransformer; \
-SentenceTransformer('${RAG_EMBEDDING_MODEL}', device='cpu'); \
-SentenceTransformer('${AUXILIARY_EMBEDDING_MODEL}', device='cpu')"
-RUN /opt/open-webui/venv/bin/python -c "\
-from faster_whisper import WhisperModel; \
-WhisperModel('${WHISPER_MODEL}', device='cpu', compute_type='int8', download_root='/opt/open-webui/models/whisper')"
+# The files of the tokenizer come from security-downloads.txt, checked, and
+# form the cache of the Hub, which the tokenizer then loads without network.
+COPY --from=source /downloads/huggingface.co/ /tmp/huggingface/
+COPY bin/tokenizer-cache.py /opt/build/tokenizer-cache.py
+RUN /opt/open-webui/venv/bin/python /opt/build/tokenizer-cache.py /tmp/huggingface "${RAG_TOKENIZER_MODEL}" /opt/open-webui/models/embedding \
+    && HF_HUB_OFFLINE=1 /opt/open-webui/venv/bin/python -c "\
+from transformers import AutoTokenizer; \
+AutoTokenizer.from_pretrained('${RAG_TOKENIZER_MODEL}', cache_dir='/opt/open-webui/models/embedding', local_files_only=True)"
+# tiktoken checks the SHA-256 it carries for each of its encodings
 RUN /opt/open-webui/venv/bin/python -c "import tiktoken; tiktoken.get_encoding('${TIKTOKEN_ENCODING_NAME}')"
+# musl gives a thread 128kB of stack, glibc 8MB; the Rust code of chromadb
+# overruns 128kB in the worker threads of Open WebUI, so every thread Python
+# starts gets PYTHON_THREAD_STACK_SIZE, 8MB by default
+COPY bin/thread-stack.pth /opt/build/thread-stack.pth
+RUN cp /opt/build/thread-stack.pth /opt/open-webui/venv/lib/python*/site-packages/
 COPY --from=source /src/backend /app/backend
 COPY --from=source /src/package.json /src/CHANGELOG.md /app/
 COPY --from=frontend /app/build /app/build
@@ -119,20 +180,25 @@ RUN /opt/open-webui/venv/bin/python -m compileall -q /app/backend /opt/open-webu
 # for such a NAME
 RUN /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --list-variables /app/backend/open_webui /opt/open-webui/variables.txt
 # The runtime closure: the shared libraries of every binary below
-# /opt/open-webui, ffmpeg with ffprobe for pydub, and pandoc with its data.
+# /opt/open-webui, ffmpeg with ffprobe for pydub, pandoc, and libsndfile,
+# which soundfile opens at import by the name libsndfile.so.
 RUN /opt/open-webui/venv/bin/python /opt/build/collect-runtime.py /runtime \
       --scan /opt/open-webui \
-      --files /etc/ssl/certs /usr/share/ca-certificates /usr/share/zoneinfo /usr/lib/locale/C.utf8 \
-      --packages ffmpeg pandoc pandoc-data
+      --files /etc/ssl /usr/share/ca-certificates /usr/share/zoneinfo /usr/lib/libsndfile.so \
+      --packages ffmpeg pandoc-cli
+# the loader of the final file tree finds every library of every ELF file in it
+RUN cp -al /runtime /verify \
+    && install -d /verify/opt \
+    && cp -al /opt/open-webui /verify/opt/open-webui \
+    && /opt/open-webui/venv/bin/python /opt/build/collect-runtime.py --verify /verify \
+    && rm -rf /verify
 RUN install -d -m 1777 /runtime/tmp
 RUN install -d /volumes/data
 
 #### open-webui: no shell, no package manager ####
-FROM mwaeckerlin/ubuntu-scratch AS open-webui
-ARG RAG_EMBEDDING_MODEL
-ARG AUXILIARY_EMBEDDING_MODEL
-ARG WHISPER_MODEL
+FROM mwaeckerlin/scratch AS open-webui
 ARG TIKTOKEN_ENCODING_NAME
+ARG RAG_TOKENIZER_MODEL
 ENV CONTAINERNAME="open-webui" \
     LANG="C.UTF-8" \
     LC_ALL="C.UTF-8" \
@@ -153,6 +219,11 @@ ENV CONTAINERNAME="open-webui" \
     ENABLE_OLLAMA_API="false" \
     ENABLE_PERSISTENT_CONFIG="false" \
     DEFAULT_USER_ROLE="user" \
+    RAG_EMBEDDING_ENGINE="openai" \
+    RAG_EMBEDDING_MODEL="text-embedding-3-small" \
+    RAG_TOKENIZER_MODEL="${RAG_TOKENIZER_MODEL}" \
+    AUDIO_STT_ENGINE="openai" \
+    AUDIO_STT_MODEL="whisper-1" \
     OFFLINE_MODE="true" \
     RAG_EMBEDDING_MODEL_AUTO_UPDATE="false" \
     ENABLE_VERSION_UPDATE_CHECK="false" \
@@ -166,17 +237,13 @@ ENV CONTAINERNAME="open-webui" \
     TRANSFORMERS_OFFLINE="1" \
     HF_HUB_VERBOSITY="error" \
     TRANSFORMERS_VERBOSITY="error" \
-    RAG_EMBEDDING_MODEL="${RAG_EMBEDDING_MODEL}" \
-    AUXILIARY_EMBEDDING_MODEL="${AUXILIARY_EMBEDDING_MODEL}" \
-    WHISPER_MODEL="${WHISPER_MODEL}" \
     TIKTOKEN_ENCODING_NAME="${TIKTOKEN_ENCODING_NAME}" \
     HF_HOME="/opt/open-webui/models/embedding" \
     SENTENCE_TRANSFORMERS_HOME="/opt/open-webui/models/embedding" \
-    WHISPER_MODEL_DIR="/opt/open-webui/models/whisper" \
     TIKTOKEN_CACHE_DIR="/opt/open-webui/models/tiktoken"
 EXPOSE 8080
 VOLUME ["/data"]
-# the first start migrates the database and loads the embedding model
+# the first start migrates the database
 HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --retries=3 \
     CMD ["/opt/open-webui/venv/bin/python", "/opt/open-webui/bin/start.py", "--health"]
 WORKDIR /app/backend
@@ -191,5 +258,22 @@ COPY --from=backend --chown=0:0 /app /app
 # upstream copies the frontend's static files into this directory at every start
 COPY --from=backend --chown=${RUN_USER}:${RUN_GROUP} /app/backend/open_webui/static /app/backend/open_webui/static
 COPY --from=backend --chown=${RUN_USER}:${RUN_GROUP} /volumes/ /
+# the hash of the files the build copies, which tests/run-all.sh compares
+ARG OPEN_WEBUI_SOURCE=""
+LABEL org.mwaeckerlin.open-webui.source="${OPEN_WEBUI_SOURCE}"
+
+#### security-lock: the pins of security-overrides.in with their hashes ####
+# `npm run lock:security` builds this target and writes its file over
+# security-overrides.txt; the image itself never builds it
+FROM mwaeckerlin/python-build AS security-lock-compile
+USER root
+RUN $PKG_INSTALL uv
+COPY --from=source /manifests/python-version /tmp/manifests/python-version
+COPY security-overrides.in /tmp/manifests/security-overrides.in
+RUN uv pip compile --no-deps --generate-hashes --no-annotate \
+      --python-version "$(cat /tmp/manifests/python-version)" --python-platform x86_64-unknown-linux-musl \
+      --output-file /tmp/manifests/security-overrides.txt /tmp/manifests/security-overrides.in
+FROM scratch AS security-lock
+COPY --from=security-lock-compile /tmp/manifests/security-overrides.txt /
 
 FROM open-webui

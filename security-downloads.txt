@@ -1,0 +1,17 @@
+# Files the build downloads outside a package registry, each with its SHA-256
+# (64 hexadecimal digits) or SHA-512 (128 digits), which the source stage of
+# the Dockerfile checks before any stage uses the file; a file lands in
+# /downloads/<host>/<path of the address>. A new version is a new line with an
+# address that names the version and the hash of that file, never an address
+# that moves.
+#
+# xlsx of SheetJS, see the SECURITY-WORKAROUND of xlsx in security-overrides.in
+https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz a0b0eade3c3b01c2ea2961f60210a9553665f267fa5f661178ff8d7a1d12254cd5fc1759623b61f78b46e6da22301d4f3eb62dc4e09f6a850292fb6e1fedc024
+#
+# the tokenizer of the build argument RAG_TOKENIZER_MODEL at one revision of
+# the Hub; bin/tokenizer-cache.py lays these files out as the cache of the Hub
+https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json 953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41
+https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/special_tokens_map.json 303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3
+https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037
+https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer_config.json acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b
+https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/vocab.txt 07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3

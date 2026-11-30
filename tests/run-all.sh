@@ -3,15 +3,32 @@
 # red group does not stop the groups after it, so one run names everything
 # there is to repair. `image` and `e2e` test the image `build` built.
 #
+# The image carries the hash of the files its build copies as the label
+# org.mwaeckerlin.open-webui.source. `image` and `e2e` run only against an
+# image of the current files: after a failed build, or when the image was built
+# from other files, they are blocked and the run is red.
+#
 # Usage: tests/run-all.sh [--list] [--from <group>] [--to <group>]
 #   --list           prints the groups in their order
 #   --from, --to     runs the groups from one to another, both included, such
 #                    as the rest of a run that was interrupted; `--from docs`
-#                    tests the image built last
+#                    tests the image built last, if it was built from the
+#                    current files
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-GROUPS_IN_ORDER=(build docs compose unit image e2e)
+# the tests build and test mwaeckerlin/open-webui:test, so a local run never
+# replaces the published latest on its machine
+export OPEN_WEBUI_TAG="${OPEN_WEBUI_TAG:-test}"
+IMAGE="mwaeckerlin/open-webui:${OPEN_WEBUI_TAG}"
+LABEL="org.mwaeckerlin.open-webui.source"
+# every tracked file the Dockerfile copies from the repository, and the Dockerfile
+mapfile -t SOURCE_FILES < <(git ls-files Dockerfile .dockerignore bin security-overrides.txt security-overrides.json security-downloads.txt)
+OPEN_WEBUI_SOURCE=$(cat "${SOURCE_FILES[@]}" | sha256sum | cut -c1-16)
+export OPEN_WEBUI_SOURCE
+
+GROUPS_IN_ORDER=(build docs compose unit image audit e2e)
+NEEDS_IMAGE=(image audit e2e)
 FROM="${GROUPS_IN_ORDER[0]}"
 TO="${GROUPS_IN_ORDER[-1]}"
 while [[ $# -gt 0 ]]; do
@@ -37,15 +54,41 @@ if [[ ${FIRST} -gt ${LAST} ]]; then
     exit 2
 fi
 
+# why the image cannot be tested, or nothing when it is the image of the current files
+image_blocked() {
+    local built
+    built=$(docker image inspect --format "{{index .Config.Labels \"${LABEL}\"}}" "${IMAGE}" 2>/dev/null) \
+        || { echo "${IMAGE} does not exist"; return; }
+    [[ "${built}" == "${OPEN_WEBUI_SOURCE}" ]] \
+        || echo "${IMAGE} was built from other files (${LABEL} ${built:-missing}, the current files ${OPEN_WEBUI_SOURCE})"
+}
+
 FAILED=()
+BLOCKED=()
+BUILD_FAILED=""
 for group in "${GROUPS_IN_ORDER[@]:${FIRST}:$((LAST - FIRST + 1))}"; do
     script="test:${group}"
     [[ "${group}" == build ]] && script=build
+    if [[ " ${NEEDS_IMAGE[*]} " == *" ${group} "* ]]; then
+        reason="${BUILD_FAILED:-$(image_blocked)}"
+        if [[ -n "${reason}" ]]; then
+            echo "==> npm run ${script}: blocked, ${reason}"
+            BLOCKED+=("${script}")
+            continue
+        fi
+    fi
     echo "==> npm run ${script}"
-    npm run --silent "${script}" || FAILED+=("${script}")
+    if [[ "${group}" == build ]]; then
+        # a failed build leaves no older image behind to be tested
+        docker image rm "${IMAGE}" > /dev/null 2>&1
+        npm run --silent build || { FAILED+=(build); BUILD_FAILED="the build of this run failed"; }
+    else
+        npm run --silent "${script}" || FAILED+=("${script}")
+    fi
 done
-if [[ ${#FAILED[@]} -gt 0 ]]; then
-    echo "==> red: ${FAILED[*]}"
+if [[ ${#FAILED[@]} -gt 0 || ${#BLOCKED[@]} -gt 0 ]]; then
+    [[ ${#FAILED[@]} -gt 0 ]] && echo "==> red: ${FAILED[*]}"
+    [[ ${#BLOCKED[@]} -gt 0 ]] && echo "==> blocked: ${BLOCKED[*]}"
     exit 1
 fi
 echo "==> every group from ${FROM} to ${TO} green"

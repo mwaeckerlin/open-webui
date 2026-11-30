@@ -37,7 +37,7 @@ _config() { "$@" docker compose --env-file "${EMPTY_ENV}" -f "${COMPOSE}" config
 
 echo "==> Compose contract: open-webui stack wiring"
 
-if ! CONFIG=$(_config env -u BIND_ADDRESS); then
+if ! CONFIG=$(_config env -u BIND_ADDRESS -u OPEN_WEBUI_TAG); then
     _fail "compose_renders" "docker compose config failed"
     CONFIG='{"services": {}}'
 else
@@ -46,7 +46,7 @@ fi
 
 # compose warns about every variable it substitutes without a value, and a
 # warning is a failure
-WARNINGS=$(env -u BIND_ADDRESS docker compose --env-file "${EMPTY_ENV}" -f "${COMPOSE}" config --format json 2>&1 > /dev/null)
+WARNINGS=$(env -u BIND_ADDRESS -u OPEN_WEBUI_TAG docker compose --env-file "${EMPTY_ENV}" -f "${COMPOSE}" config --format json 2>&1 > /dev/null)
 if [[ -z "${WARNINGS}" ]]; then
     _pass "compose_renders_without_warning"
 else
@@ -57,10 +57,14 @@ BUILT=$(python3 -c '
 import json, sys
 services = json.load(sys.stdin)["services"]
 print(" ".join(sorted("{}={}".format(n, s.get("image")) for n, s in services.items() if "build" in s)))' <<< "${CONFIG}")
-if [[ "${BUILT}" == "open-webui=mwaeckerlin/open-webui" ]]; then
+BUILT_TEST=$(_config env -u BIND_ADDRESS OPEN_WEBUI_TAG=test | python3 -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+print(" ".join(sorted("{}={}".format(n, s.get("image")) for n, s in services.items() if "build" in s)))')
+if [[ "${BUILT}" == "open-webui=mwaeckerlin/open-webui:latest" && "${BUILT_TEST}" == "open-webui=mwaeckerlin/open-webui:test" ]]; then
     _pass "builds_mwaeckerlin_open_webui"
 else
-    _fail "builds_mwaeckerlin_open_webui" "built services: ${BUILT}"
+    _fail "builds_mwaeckerlin_open_webui" "built services: ${BUILT}; with OPEN_WEBUI_TAG=test: ${BUILT_TEST}"
 fi
 
 TARGETS=$(python3 -c '
@@ -107,6 +111,28 @@ if [[ "${HEADERS}" == "X-authentik-email X-authentik-name" ]]; then
     _pass "trusted_headers_of_authentik"
 else
     _fail "trusted_headers_of_authentik" "email and name header: ${HEADERS}"
+fi
+
+# Tika for the text in the images of PDF documents: off unless the profile
+# tika is active, and then hardened and wired to open-webui
+TIKA_OFF=$(python3 -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+environment = services.get("open-webui", {}).get("environment", {})
+print("tika" in services, repr(environment.get("CONTENT_EXTRACTION_ENGINE")), environment.get("PDF_EXTRACT_IMAGES"))' <<< "${CONFIG}")
+TIKA_ON=$(_config env -u BIND_ADDRESS COMPOSE_PROFILES=tika CONTENT_EXTRACTION_ENGINE=tika PDF_EXTRACT_IMAGES=true | python3 -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+tika = services.get("tika", {})
+environment = services.get("open-webui", {}).get("environment", {})
+print(tika.get("image"), tika.get("user"), tika.get("cap_drop"), tika.get("security_opt"), tika.get("ports"),
+      environment.get("CONTENT_EXTRACTION_ENGINE"), environment.get("PDF_EXTRACT_IMAGES"),
+      environment.get("TIKA_SERVER_URL"), environment.get("TIKA_SERVER_VERSION"))')
+if [[ "${TIKA_OFF}" == "False '' false" \
+    && "${TIKA_ON}" == "apache/tika:latest-full 35002:35002 ['ALL'] ['no-new-privileges:true'] None tika true http://tika:9998 4" ]]; then
+    _pass "tika_optional_for_pdf_images"
+else
+    _fail "tika_optional_for_pdf_images" "off: ${TIKA_OFF}; on: ${TIKA_ON}"
 fi
 
 PUBLISHED=$(python3 -c '

@@ -1,0 +1,25 @@
+# The models Open WebUI expects from LiteLLM under the names of the image
+# defaults, each served by a model server of the test stack. LiteLLM accepts
+# only the key in LITELLM_MASTER_KEY and records every call at the stand-in.
+litellm_settings:
+  callbacks: ["record.proxy_handler_instance"]
+model_list:
+  - model_name: stand-in-model
+    litellm_params:
+      model: openai/stand-in-model
+      api_base: http://stand-in:8000/v1
+      api_key: e2e-stand-in-key
+  - model_name: text-embedding-3-small
+    litellm_params:
+      model: openai/bge-base-en-v1.5
+      api_base: http://embedding:8080/v1
+      api_key: e2e-embedding-key
+    model_info:
+      mode: embedding
+  - model_name: whisper-1
+    litellm_params:
+      model: openai/whisper-1
+      api_base: http://whisper:8080/v1
+      api_key: e2e-whisper-key
+    model_info:
+      mode: audio_transcription

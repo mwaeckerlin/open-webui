@@ -1,45 +1,66 @@
 #!/usr/bin/env bash
 # End to end: starts the built image in tests/e2e/docker-compose.yml without
-# internet access, in front of the stand-in for LiteLLM, and checks the page,
-# the sign-in through the trusted header, the closed sign-up, the chat with the
-# key from the file secret and the data volume; then a new container with
-# another key, another address of the backend and every model shown to every
-# user, and the chat in Chromium. The compose project and the container names
-# derive from the path of the checkout, so two checkouts never share a stack.
+# internet access, behind LiteLLM with real model servers for embeddings and
+# speech and the stand-in for the chat model. The start refuses the text in
+# PDF images without Tika. The previous release builds a knowledge base and a
+# chat file on a volume of its own; this release finds neither until
+# `start.py --reindex` embeds them anew through LiteLLM. Then the page, the sign-in through the trusted header, the closed
+# sign-up, the chat, the documents and the speech with the key from the file
+# secret and the data volume; a new container with another key, another
+# address of LiteLLM and every model shown to every user; Chromium with chat,
+# documents, speech and their errors; and Chromium again while LiteLLM is
+# stopped. The compose project and the container names derive from the path
+# of the checkout, so two checkouts never share a stack.
 #
 # Usage: tests/run-e2e.sh   (after `npm run build`)
-# Writes the log of open-webui to build/e2e-open-webui.log and the pictures
-# of Chromium to build/screenshots/.
+# Writes the log of open-webui to build/e2e-open-webui.log, the log while
+# LiteLLM is stopped to build/e2e-open-webui-litellm-down.log, the calls LiteLLM
+# recorded to build/e2e-litellm-requests.json and the pictures of Chromium to
+# build/screenshots/.
 
 set -uo pipefail
 cd "$(dirname "$0")/e2e"
 
+# the release before this one, the start of the upgrade check; with
+# --previous the whole suite tests it in place of the image under test, as
+# the reference a new image is compared with
+export E2E_PREVIOUS_IMAGE="${E2E_PREVIOUS_IMAGE:-mwaeckerlin/open-webui:1.0.0-20261127}"
+if [[ "${1:-}" == --previous ]]; then
+    export OPEN_WEBUI_TAG="${E2E_PREVIOUS_IMAGE##*:}"
+    docker image inspect "${E2E_PREVIOUS_IMAGE}" > /dev/null 2>&1 || docker pull "${E2E_PREVIOUS_IMAGE}" || exit 1
+fi
+
 export E2E_LITELLM_KEY_A="e2e-litellm-key-a-of-the-test-stack"
 export E2E_LITELLM_KEY_B="e2e-litellm-key-b-of-the-test-stack"
+export E2E_LITELLM_MASTER_KEY="${E2E_LITELLM_KEY_A}"
+export E2E_LITELLM_HOST=litellm
 CHECKOUT=$(cd ../.. && pwd)
 PROJECT="open-webui-e2e-$(printf '%s' "${CHECKOUT}" | sha256sum | cut -c1-8)"
 COMPOSE=(docker compose -p "${PROJECT}" -f docker-compose.yml)
 ARTIFACTS=../../build
 LOG="${ARTIFACTS}/e2e-open-webui.log"
+DOWN_LOG="${ARTIFACTS}/e2e-open-webui-litellm-down.log"
 BROWSER="${PROJECT}-browser"
+REFUSED_START="${PROJECT}-refused-start"
 # what Python, aiohttp, httpx and requests log for a request that found no way out
 OUTSIDE_FAILURE='Temporary failure in name resolution|Name or service not known|No address associated with hostname|Cannot connect to host|Failed to establish a new connection|Max retries exceeded|ConnectError|ClientConnectorError|Network is unreachable'
 FAIL=0
 
 cleanup() {
-    docker rm -f "${BROWSER}" > /dev/null 2>&1
+    docker rm -f "${BROWSER}" "${REFUSED_START}" > /dev/null 2>&1
     "${COMPOSE[@]}" down -v --remove-orphans > /dev/null 2>&1
 }
 trap cleanup EXIT
 cleanup
-mkdir -p "${ARTIFACTS}"
+mkdir -p "${ARTIFACTS}/screenshots"
 : > "${LOG}"
+: > "${DOWN_LOG}"
 
-container() { "${COMPOSE[@]}" ps -q open-webui; }
+container() { "${COMPOSE[@]}" ps -q "$1"; }
 
 wait_healthy() {
-    local id
-    id=$(container)
+    local service="$1" id
+    id=$(container "${service}")
     for _ in $(seq 1 120); do
         case "$(docker inspect --format '{{.State.Health.Status}}' "${id}" 2>/dev/null)" in
             healthy) return 0 ;;
@@ -47,15 +68,87 @@ wait_healthy() {
         esac
         sleep 5
     done
-    echo "  FAIL  open-webui_becomes_healthy: $(docker inspect --format '{{.State.Health.Status}}' "${id}")"
-    "${COMPOSE[@]}" logs --tail 80 open-webui
+    echo "  FAIL  ${service}_becomes_healthy: $(docker inspect --format '{{.State.Health.Status}}' "${id}")"
+    "${COMPOSE[@]}" logs --tail 80 "${service}"
     return 1
 }
 
+# Chromium, with the headers of the forwardAuth middleware, as a role user;
+# the pictures of each run go to their own directory
+browser() {
+    local markers="$1" pictures="$2"
+    docker rm -f "${BROWSER}" > /dev/null 2>&1
+    # --no-deps: the browser joins the running open-webui, which keeps the
+    # settings of its phase
+    E2E_BROWSER_MARKERS="${markers}" "${COMPOSE[@]}" run --no-deps --name "${BROWSER}" browser || FAIL=1
+    rm -rf "${ARTIFACTS}/screenshots/${pictures}"
+    docker cp "${BROWSER}:/tmp/screenshots" "${ARTIFACTS}/screenshots/${pictures}" > /dev/null 2>&1
+    docker rm -f "${BROWSER}" > /dev/null 2>&1
+}
+
 echo "==> Open WebUI end to end, compose project ${PROJECT}"
-"${COMPOSE[@]}" build check browser || exit 1
-"${COMPOSE[@]}" up -d stand-in open-webui || exit 1
-wait_healthy || exit 1
+"${COMPOSE[@]}" build check || exit 1
+"${COMPOSE[@]}" build browser proxy embedding whisper || exit 1
+"${COMPOSE[@]}" up -d stand-in embedding whisper proxy tika || exit 1
+for service in embedding whisper proxy tika; do
+    wait_healthy "${service}" || exit 1
+done
+echo "  PASS  model_servers_litellm_and_tika_become_healthy"
+
+# the text in the images of PDF documents needs Tika in this image: without it
+# the start stops and names the variable and what to set
+REFUSED=$(timeout 120 "${COMPOSE[@]}" run --rm --no-deps --name "${REFUSED_START}" -e PDF_EXTRACT_IMAGES=true open-webui 2>&1)
+STATUS=$?
+docker rm -f "${REFUSED_START}" > /dev/null 2>&1
+if [[ ${STATUS} -ne 0 && "${REFUSED}" == *"PDF_EXTRACT_IMAGES=true"*"CONTENT_EXTRACTION_ENGINE=tika"* ]]; then
+    echo "  PASS  start_refuses_text_in_pdf_images_without_tika"
+else
+    echo "  FAIL  start_refuses_text_in_pdf_images_without_tika: exit ${STATUS}: ${REFUSED}"
+    FAIL=1
+fi
+
+# the previous release with its local embedding model, then this release on
+# its volume
+"${COMPOSE[@]}" up -d previous || exit 1
+wait_healthy previous || exit 1
+E2E_CHECK_URL=http://previous:8080 "${COMPOSE[@]}" run --rm check upgrade-before || FAIL=1
+"${COMPOSE[@]}" rm -sf previous > /dev/null 2>&1
+"${COMPOSE[@]}" up -d upgraded || exit 1
+wait_healthy upgraded || exit 1
+echo "  PASS  this_release_becomes_healthy_on_the_volume_of_the_previous_one"
+E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-after || FAIL=1
+# the reindex of the upgrade in README.md, run in the container as an operator does
+reindex() {
+    docker exec "$(container upgraded)" /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --reindex "$1" 2>&1
+}
+# an address without an account and a role user are refused before anything
+# signs in; upgrade-reindexed checks that no account was created
+for refused in "unknown@e2e.test:no account has the e-mail address unknown@e2e.test" \
+               "user@e2e.test:user@e2e.test is no administrator"; do
+    REINDEX=$(reindex "${refused%%:*}")
+    STATUS=$?
+    if [[ ${STATUS} -ne 0 && "${REINDEX}" == *"${refused#*:}"* ]]; then
+        echo "  PASS  reindex_refuses_${refused%%@*}"
+    else
+        echo "  FAIL  reindex_refuses_${refused%%@*}: exit ${STATUS}: ${REINDEX}"
+        FAIL=1
+    fi
+done
+REINDEX=$(reindex admin@e2e.test)
+STATUS=$?
+echo "${REINDEX}" | sed 's/^/        /'
+if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* ]]; then
+    echo "  PASS  reindex_command_embeds_knowledge_memories_and_every_file_again"
+else
+    echo "  FAIL  reindex_command_embeds_knowledge_memories_and_every_file_again: exit ${STATUS}"
+    FAIL=1
+fi
+E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reindexed || FAIL=1
+"${COMPOSE[@]}" logs --no-color upgraded >> "${LOG}" 2>&1
+"${COMPOSE[@]}" rm -sf upgraded > /dev/null 2>&1
+
+"${COMPOSE[@]}" up -d open-webui || exit 1
+wait_healthy open-webui || exit 1
 echo "  PASS  open-webui_becomes_healthy_without_internet"
 
 OUTPUT=$("${COMPOSE[@]}" run --rm check first)
@@ -65,7 +158,7 @@ TOKEN=$(sed -n 's/^TOKEN //p' <<< "${OUTPUT}")
 [[ ${STATUS} -eq 0 && -n "${TOKEN}" ]] || FAIL=1
 
 # docker inspect shows the path of the key, never the key
-CONFIGURATION=$(docker inspect --format '{{join .Config.Env "\n"}}' "$(container)")
+CONFIGURATION=$(docker inspect --format '{{join .Config.Env "\n"}}' "$(container open-webui)")
 if grep -q -e "${E2E_LITELLM_KEY_A}" -e "${E2E_LITELLM_KEY_B}" <<< "${CONFIGURATION}" \
     || ! grep -qx 'OPENAI_API_KEY_FILE=/run/secrets/litellm_key_a' <<< "${CONFIGURATION}"; then
     echo "  FAIL  litellm_key_only_as_path_in_the_container_configuration"
@@ -76,7 +169,7 @@ fi
 
 # the hardening of the compose file: user 100, group shared-access, no
 # capability, no new privileges
-PROCESS=$(docker exec "$(container)" /opt/open-webui/venv/bin/python -c '
+PROCESS=$(docker exec "$(container open-webui)" /opt/open-webui/venv/bin/python -c '
 import os
 status = open("/proc/self/status").read().splitlines()
 fields = dict(line.split(":\t", 1) for line in status if ":\t" in line)
@@ -87,7 +180,7 @@ else
     echo "  FAIL  runs_as_uid_100_gid_1000_group_500_without_capabilities: uid gid group-500 CapEff NoNewPrivs ${PROCESS}"
     FAIL=1
 fi
-if docker exec "$(container)" /usr/bin/ffmpeg -hide_banner -f lavfi -i anullsrc -t 0.1 -f mp3 -y /tmp/e2e.mp3 > /dev/null 2>&1; then
+if docker exec "$(container open-webui)" /usr/bin/ffmpeg -hide_banner -f lavfi -i anullsrc -t 0.1 -f mp3 -y /tmp/e2e.mp3 > /dev/null 2>&1; then
     echo "  PASS  ffmpeg_converts_in_the_hardened_container"
 else
     echo "  FAIL  ffmpeg_converts_in_the_hardened_container"
@@ -97,20 +190,20 @@ fi
 "${COMPOSE[@]}" run --rm check database || FAIL=1
 
 # a new container on the same volume, with the second key, the second address
-# of the backend and every model shown to every user
+# of LiteLLM and every model shown to every user; LiteLLM now answers only
+# under the second address and only to the second key
 "${COMPOSE[@]}" logs --no-color open-webui >> "${LOG}" 2>&1
-E2E_KEY_SECRET=litellm_key_b E2E_OPENAI_URL=http://stand-in-b:8000/v1 E2E_BYPASS_MODEL_ACCESS_CONTROL=true \
+export E2E_LITELLM_MASTER_KEY="${E2E_LITELLM_KEY_B}"
+export E2E_LITELLM_HOST=litellm-b
+"${COMPOSE[@]}" up -d proxy || exit 1
+wait_healthy proxy || exit 1
+E2E_KEY_SECRET=litellm_key_b E2E_OPENAI_URL=http://litellm-b:4000/v1 E2E_BYPASS_MODEL_ACCESS_CONTROL=true \
     "${COMPOSE[@]}" up -d open-webui || exit 1
-wait_healthy || exit 1
+wait_healthy open-webui || exit 1
 echo "  PASS  open-webui_becomes_healthy_again_on_the_same_volume"
 E2E_TOKEN="${TOKEN}" "${COMPOSE[@]}" run --rm check restarted || FAIL=1
 
-# Chromium, with the headers of the forwardAuth middleware, as a role user
-docker rm -f "${BROWSER}" > /dev/null 2>&1
-"${COMPOSE[@]}" run --name "${BROWSER}" browser || FAIL=1
-rm -rf "${ARTIFACTS}/screenshots"
-docker cp "${BROWSER}:/tmp/screenshots" "${ARTIFACTS}/screenshots" > /dev/null 2>&1
-docker rm -f "${BROWSER}" > /dev/null 2>&1
+browser "not litellm_down" litellm
 "${COMPOSE[@]}" logs --no-color open-webui >> "${LOG}" 2>&1
 
 FAILURES=$(grep -E -c "${OUTSIDE_FAILURE}" "${LOG}")
@@ -120,6 +213,32 @@ if [[ ! -s "${LOG}" || "${FAILURES}" -ne 0 ]]; then
     FAIL=1
 else
     echo "  PASS  log_names_no_failed_request_to_the_outside"
+fi
+
+# the calls LiteLLM recorded, as Open WebUI sent them, for the operator of LiteLLM
+"${COMPOSE[@]}" run --rm --entrypoint /opt/open-webui/venv/bin/python check -c \
+    'import urllib.request; print(urllib.request.urlopen("http://stand-in:8000/e2e/requests").read().decode())' \
+    > "${ARTIFACTS}/e2e-litellm-requests.json" 2>/dev/null
+
+# LiteLLM stopped: the page names the failure and keeps working
+SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+"${COMPOSE[@]}" stop proxy > /dev/null 2>&1 || exit 1
+browser "litellm_down" litellm-down
+"${COMPOSE[@]}" logs --no-color --since "${SINCE}" open-webui >> "${DOWN_LOG}" 2>&1
+# the page of speech to text shows the fixed text of Open WebUI for a failed
+# connection; the log names the address that did not answer
+NAMED=$(grep -c "Cannot connect to host ${E2E_LITELLM_HOST}:4000" "${DOWN_LOG}")
+if [[ "${NAMED}" -gt 0 ]]; then
+    echo "  PASS  log_names_litellm_while_it_is_down"
+else
+    echo "  FAIL  log_names_litellm_while_it_is_down: no line names ${E2E_LITELLM_HOST}:4000 in ${DOWN_LOG}"
+    FAIL=1
+fi
+if docker exec "$(container open-webui)" /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --health; then
+    echo "  PASS  open-webui_stays_healthy_while_litellm_is_down"
+else
+    echo "  FAIL  open-webui_stays_healthy_while_litellm_is_down"
+    FAIL=1
 fi
 
 if [[ ${FAIL} -ne 0 ]]; then

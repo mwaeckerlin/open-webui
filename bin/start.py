@@ -15,6 +15,18 @@ AWS_SHARED_CREDENTIALS_FILE, which a library reads. A NAME that is set as well
 as NAME_FILE stops the start: two sources for one key leave it open which one
 is in use.
 
+Open WebUI reads the address and the key of the embeddings and of the speech
+input apart from those of the chat, and its defaults for them point to
+api.openai.com unless the chat does too. The start gives every one of them
+that is not set the address in OPENAI_API_BASE_URL and the key in
+OPENAI_API_KEY, so LiteLLM answers all three with one secret.
+
+A setting that cannot work in this image stops the start with the variable,
+its value and what to set instead: a local embedding or speech engine, a
+local embedding model, the text in the images of PDF documents without Tika,
+a setting of the local models of version 1.0.0, or a thread stack that
+Python refuses.
+
 Without WEBUI_SECRET_KEY, the start generates one into
 $DATA_DIR/.webui_secret_key once and reuses it at every later start, so a new
 container keeps every session valid. Then the process becomes uvicorn, with
@@ -24,6 +36,9 @@ no shell in between.
     start.py --health                    exit 0 when Open WebUI answers /health
     start.py --list-variables SRC OUT    write the variables the Python source
                                          below SRC reads into OUT, for the build
+    start.py --reindex EMAIL             in the running container: embed every
+                                         knowledge base, memory and file again,
+                                         signed in as the administrator EMAIL
 """
 import json
 import os
@@ -44,9 +59,29 @@ KEY_FILE_NAME = ".webui_secret_key"
 # variables the image depends on; a list without them was not read from the source
 REQUIRED_VARIABLES = ("OPENAI_API_BASE_URL", "OPENAI_API_KEY", "WEBUI_SECRET_KEY")
 SOURCE_VARIABLE = re.compile(r"""(?:getenv|environ\.get|environ\[)\(?\s*['"]([A-Z][A-Z0-9_]*)['"]""")
+# the settings of the embeddings and of the speech input, and the setting of
+# the chat each one takes when it is not set
+LITELLM_SETTINGS = {
+    "RAG_OPENAI_API_BASE_URL": "OPENAI_API_BASE_URL",
+    "RAG_OPENAI_API_KEY": "OPENAI_API_KEY",
+    "AUDIO_STT_OPENAI_API_BASE_URL": "OPENAI_API_BASE_URL",
+    "AUDIO_STT_OPENAI_API_KEY": "OPENAI_API_KEY",
+}
 # a stored key that another start is writing at the same moment
 KEY_READ_ATTEMPTS = 10
 KEY_READ_PAUSE = 0.2
+# the smallest stack Python accepts for a thread (threading.stack_size)
+MINIMUM_THREAD_STACK = 32768
+DEFAULT_THREAD_STACK = 8388608
+# settings of version 1.0.0 that served its local models, which this image no
+# longer carries, and what takes their place; they have no effect any more
+WITHOUT_EFFECT = {
+    "AUXILIARY_EMBEDDING_MODEL": "the leaderboard ranks without a model of its own; remove it",
+    "WHISPER_MODEL": "set AUDIO_STT_MODEL to a speech model LiteLLM offers, whisper-1 by default, and remove it",
+    "WHISPER_MODEL_DIR": "the image holds no speech model; remove it",
+}
+# the three calls of «Reindex» in Admin Panel, Settings, Documents
+REINDEX_CALLS = ("/api/v1/knowledge/reindex", "/api/v1/knowledge/metadata/reindex", "/api/v1/memories/reindex")
 
 
 def read_text(path, what):
@@ -103,6 +138,51 @@ def secrets_from_files(environment, variables):
         if not value:
             raise SystemExit(f"start: {name} names {path}, which is empty")
         environment[target] = value
+    return environment
+
+
+def litellm_for_documents_and_speech(environment):
+    """The address and the key of the chat for the embeddings and the speech input that have none."""
+    for name, source in LITELLM_SETTINGS.items():
+        if not environment.get(name) and environment.get(source):
+            environment[name] = environment[source]
+    return environment
+
+
+def unusable_settings(environment):
+    """Every setting whose value cannot work in this image, each with the
+    variable, its value and what to set instead."""
+    problems = []
+    stack = environment.get("PYTHON_THREAD_STACK_SIZE", "")
+    if stack and not (stack.isdigit() and int(stack) >= MINIMUM_THREAD_STACK):
+        problems.append(f"PYTHON_THREAD_STACK_SIZE={stack} is no number of bytes of at least {MINIMUM_THREAD_STACK}; "
+                        f"set such a number, {DEFAULT_THREAD_STACK} by default, or remove it")
+    if environment.get("RAG_EMBEDDING_ENGINE") == "":
+        problems.append("RAG_EMBEDDING_ENGINE is empty, the local embedding engine, which this image does not carry; "
+                        "set RAG_EMBEDDING_ENGINE=openai for LiteLLM")
+    if environment.get("AUDIO_STT_ENGINE") == "":
+        problems.append("AUDIO_STT_ENGINE is empty, the local Whisper, which this image does not carry; "
+                        "set AUDIO_STT_ENGINE=openai for LiteLLM")
+    if environment.get("PDF_EXTRACT_IMAGES", "").lower() == "true" and not environment.get("CONTENT_EXTRACTION_ENGINE"):
+        problems.append("PDF_EXTRACT_IMAGES=true reads the text in the images of PDF documents with a local model, "
+                        "which this image does not carry; set CONTENT_EXTRACTION_ENGINE=tika with TIKA_SERVER_URL, "
+                        "or PDF_EXTRACT_IMAGES=false")
+    return problems
+
+
+def settings_without_effect(environment):
+    """Every setting of the local models of version 1.0.0 that is still set."""
+    return [f"{name}={environment[name]} has no effect in this image: {instead}"
+            for name, instead in WITHOUT_EFFECT.items() if environment.get(name)]
+
+
+def check_settings(environment):
+    """Stop for a setting that cannot work, warn for one without effect."""
+    for warning in settings_without_effect(environment):
+        print(f"start: warning: {warning}", file=sys.stderr, flush=True)
+    problems = unusable_settings(environment)
+    if problems:
+        raise SystemExit("start: " + "\nstart: ".join(problems))
     return environment
 
 
@@ -171,6 +251,90 @@ def command(environment, arguments=()):
     ]
 
 
+class Refused(Exception):
+    """An answer of Open WebUI with an error status."""
+
+
+def call(base, method, path, headers, body=None, timeout=3600):
+    """The JSON answer of Open WebUI at base, without a proxy."""
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(base + path, data=data, method=method,
+                                     headers={**headers, **({"Content-Type": "application/json"} if data else {})})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode(errors="replace")[:300]
+        error.close()
+        raise Refused(f"{method} {path} answered {error.code}: {detail}")
+
+
+def stored_records(email, backend=BACKEND_DIRECTORY):
+    """The role of the account of email, None without one, and the id of every
+    stored file of every user, read through the models of Open WebUI from its
+    database, whatever BYPASS_ADMIN_ACCESS_CONTROL says."""
+    import asyncio
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+    from open_webui.models.files import Files
+    from open_webui.models.users import Users
+
+    async def read():
+        user = await Users.get_user_by_email(email.lower())
+        return (user.role if user else None), [file.id for file in await Files.get_files()]
+
+    return asyncio.run(read())
+
+
+def reindex(email, environment, base=f"http://127.0.0.1:{PORT}", records=stored_records):
+    """Embed every stored document again with the embedding model of now.
+
+    The account of email must exist as an administrator in the database
+    before anything signs in, so the trusted header creates no account. The
+    three calls of «Reindex» in Admin Panel, Settings, Documents rebuild the
+    knowledge bases, their metadata and the memories; every file of every
+    user, the files attached to chats among them, is then embedded again from
+    its stored text, as «Save» of its indexed text in the page does. A file
+    that fails is named, the others go on, and the exit is 1; a second run
+    embeds everything again."""
+    header = environment.get("WEBUI_AUTH_TRUSTED_EMAIL_HEADER")
+    if not header:
+        raise SystemExit("start: --reindex signs in through the header in WEBUI_AUTH_TRUSTED_EMAIL_HEADER, "
+                         "which is not set")
+    role, files = records(email)
+    if role is None:
+        raise SystemExit(f"start: no account has the e-mail address {email}; name the address of an administrator")
+    if role != "admin":
+        raise SystemExit(f"start: {email} is no administrator; name the e-mail address of an administrator")
+    try:
+        user = call(base, "POST", "/api/v1/auths/signin", {header: email}, {"email": "", "password": ""})
+        headers = {header: email, "Authorization": f"Bearer {user['token']}"}
+        for path in REINDEX_CALLS:
+            call(base, "POST", path, headers)
+            print(f"start: {path} done", flush=True)
+    except (Refused, OSError, ValueError, KeyError, TypeError) as error:
+        raise SystemExit(f"start: the reindex at {base} stopped, run it again: {error}")
+    embedded, empty, failed = 0, 0, []
+    for identifier in files:
+        try:
+            content = call(base, "GET", f"/api/v1/files/{identifier}/data/content", headers).get("content") or ""
+            if not content.strip():
+                empty += 1
+                continue
+            call(base, "POST", f"/api/v1/files/{identifier}/data/content/update", headers, {"content": content})
+            embedded += 1
+        except (Refused, OSError, ValueError, AttributeError) as error:
+            failed.append(f"file {identifier}: {error}")
+    print(f"start: {embedded} of {len(files)} files embedded again, {empty} without text, {len(failed)} failed",
+          flush=True)
+    for failure in failed:
+        print(f"start: {failure}", flush=True)
+    if failed:
+        print("start: run --reindex again; it embeds every file anew", flush=True)
+    return 1 if failed else 0
+
+
 def health(url=f"http://127.0.0.1:{PORT}/health", timeout=5):
     """0 when Open WebUI answers its health endpoint with status true; no proxy."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -190,7 +354,14 @@ def main():
         return health()
     if arguments[:1] == ["--list-variables"] and len(arguments) == 3:
         return list_variables(arguments[1], arguments[2])
-    environment = secret_key(secrets_from_files(dict(os.environ), known_variables()))
+    if arguments[:1] == ["--reindex"] and len(arguments) == 2:
+        # the settings of the server for the models of Open WebUI: its secrets,
+        # a DATABASE_URL_FILE among them, and the session key it stored, which
+        # Open WebUI requires at import
+        os.environ.update(secret_key(secrets_from_files(dict(os.environ), known_variables())))
+        return reindex(arguments[1], os.environ)
+    environment = check_settings(dict(os.environ))
+    environment = secret_key(litellm_for_documents_and_speech(secrets_from_files(environment, known_variables())))
     os.chdir(BACKEND_DIRECTORY)
     program = command(environment, arguments)
     os.execve(program[0], program, environment)
