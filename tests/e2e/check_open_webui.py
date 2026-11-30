@@ -66,7 +66,8 @@ RIVER = "Aare"
 RIVER_QUESTION = "Which river flows through the test town?"
 # the address the refused `start.py --reindex` of tests/run-e2e.sh names
 UNKNOWN = "unknown@e2e.test"
-SPEECH = "ask not what your country can do for you"
+# whisper writes «ask not» or «asked not» for the same sample, depending on the CPU
+SPEECH = re.compile(r"\bask(ed)? not what your country can do for you\b")
 KNOWLEDGE = "Upgrade check"
 
 PASSED = 0
@@ -258,7 +259,7 @@ def documents_and_speech(token, key, phase):
     status, transcript, text = transcribe(token)
     transcribed = litellm_calls("transcription", SPEECH_MODEL, before + 1) - before
     check(f"speech_transcribed_through_litellm{phase}",
-          status == 200 and SPEECH in words(transcript) and transcribed == 1,
+          status == 200 and SPEECH.search(words(transcript)) and transcribed == 1,
           f"{transcribed} transcription calls of LiteLLM, status {status}: {text[:300]}")
 
 

@@ -1,5 +1,8 @@
 # Changelog
 
+- 2026-11-30 **1.0.3**
+    - Version 1.0.2 was not published, because its test run on amd64 failed: the speech sample was transcribed as «asked not what your country can do for you», and the test accepted only «ask not». The test accepts both spellings; the image of 1.0.3 carries the changes of 1.0.2 (arm64 build, filelock 4.3.2 with unstructured 0.27.38, no chromadb server)
+
 - 2026-11-30 **1.0.2**
     - The image builds for arm64 again: the packages that compile from source no longer receive a compiler option of clang that Alpine's compiler refuses
     - The image carries filelock 4.3.2 with unstructured 0.27.38, which closes the 13 published filelock advisories; documents read as before
