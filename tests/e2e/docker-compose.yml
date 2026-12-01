@@ -6,13 +6,16 @@
 # embedding model and whisper.cpp with a speech model. The keys are test
 # values of this stack only.
 
-# the machine queue attributes the containers to the run that started them
+# the machine queue attributes the containers to the run that started them,
+# and the owner label names the checkout whose runner started them; the images
+# carry tags of this checkout, which tests/run-e2e.sh sets
 x-labels: &labels
   claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  open-webui.e2e-owner: ${E2E_OWNER:?tests/run-e2e.sh sets the owner of the checkout}
 
 # the settings and the hardening of docker-compose.yml
 x-open-webui: &open-webui
-  image: mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
+  image: ${E2E_IMAGE:?tests/run-e2e.sh tags the image under test}
   labels: *labels
   user: "100:1000"
   group_add:
@@ -107,7 +110,7 @@ services:
   # address no longer resolves and the first key is refused
   proxy:
     build: litellm
-    image: mwaeckerlin/open-webui-e2e-litellm
+    image: ${E2E_PROXY_IMAGE:?tests/run-e2e.sh names the image of LiteLLM}
     labels: *labels
     environment:
       LITELLM_MASTER_KEY: ${E2E_LITELLM_MASTER_KEY:-}
@@ -117,7 +120,7 @@ services:
           - ${E2E_LITELLM_HOST:-litellm}
 
   stand-in:
-    image: mwaeckerlin/open-webui-e2e-check
+    image: ${E2E_CHECK_IMAGE:?tests/run-e2e.sh names the image of the test client}
     labels: *labels
     entrypoint: ["/opt/open-webui/venv/bin/python", "/opt/open-webui-tests/stand_in.py"]
     healthcheck:
@@ -127,7 +130,7 @@ services:
 
   embedding:
     build: embedding
-    image: mwaeckerlin/open-webui-e2e-embedding
+    image: ${E2E_EMBEDDING_IMAGE:?tests/run-e2e.sh names the image of the embedding server}
     labels: *labels
     cap_drop:
       - ALL
@@ -138,7 +141,7 @@ services:
 
   whisper:
     build: whisper
-    image: mwaeckerlin/open-webui-e2e-whisper
+    image: ${E2E_WHISPER_IMAGE:?tests/run-e2e.sh names the image of the speech server}
     labels: *labels
     cap_drop:
       - ALL
@@ -169,8 +172,8 @@ services:
     build:
       context: .
       args:
-        OPEN_WEBUI_IMAGE: mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
-    image: mwaeckerlin/open-webui-e2e-check
+        OPEN_WEBUI_IMAGE: ${E2E_IMAGE:?tests/run-e2e.sh tags the image under test}
+    image: ${E2E_CHECK_IMAGE:?tests/run-e2e.sh names the image of the test client}
     labels: *labels
     environment:
       OPEN_WEBUI_URL: ${E2E_CHECK_URL:-http://open-webui:8080}
@@ -193,8 +196,8 @@ services:
       context: .
       dockerfile: browser/Dockerfile
       args:
-        OPEN_WEBUI_IMAGE: mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
-    image: mwaeckerlin/open-webui-e2e-browser
+        OPEN_WEBUI_IMAGE: ${E2E_IMAGE:?tests/run-e2e.sh tags the image under test}
+    image: ${E2E_BROWSER_IMAGE:?tests/run-e2e.sh names the image of the browser}
     labels: *labels
     # Chromium opens Open WebUI as localhost, a secure context, as a browser
     # does behind the HTTPS of a deployment; without one the page has no
@@ -213,8 +216,11 @@ secrets:
 
 volumes:
   data:
+    labels: *labels
   upgrade:
+    labels: *labels
 
 networks:
   e2e:
     internal: true
+    labels: *labels

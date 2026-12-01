@@ -12,19 +12,43 @@ turns the audit red, an advisory whose fixed version a marker raises among
 them, as when a pin is lost. The audit needs the registry of npm and
 api.osv.dev.
 
-    tests/audit.py            audits mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}
+    AUDIT_OSV_MAX_PAGES       the most requests per OSV query that follow its pages, 1000 by default
+    tests/audit-check.sh      audits the image of this checkout, open-webui-test:<owner>,
+                              and builds the frontend stage as open-webui-audit-frontend:<owner>
+                              (E2E_IMAGE and AUDIT_FRONTEND_IMAGE name them for tests/audit.py)
 """
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import urllib.request
 
-IMAGE = f"mwaeckerlin/open-webui:{os.environ.get('OPEN_WEBUI_TAG') or 'latest'}"
-FRONTEND = "mwaeckerlin/open-webui:audit-frontend"
+IMAGE = os.environ.get("E2E_IMAGE", "")
+FRONTEND = os.environ.get("AUDIT_FRONTEND_IMAGE", "")
+# every container of the audit carries the owner of the checkout and the run of the machine queue
+LABELS = ["--label", f"claude.machine-run={os.environ.get('PACTA_LOCK_HOLDER_MACHINE', '')}",
+          "--label", f"open-webui.e2e-owner={os.environ.get('E2E_OWNER', '')}"]
+# the label of this invocation, by which tests/audit-check.sh finds and ends what the audit
+# started, whatever happened to the docker client that attached to it
+if os.environ.get("AUDIT_RUN_LABEL"):
+    LABELS += ["--label", os.environ["AUDIT_RUN_LABEL"]]
 PYTHON = "/opt/open-webui/venv/bin/python"
-OSV = "https://api.osv.dev/v1"
+OSV = os.environ.get("AUDIT_OSV_URL", "https://api.osv.dev/v1")
+# the most requests per query that follow next_page_token, AUDIT_OSV_MAX_PAGES, 1000 by default;
+# a set of pages that does not end by then is an incomplete observation and fails the audit
+DEFAULT_MAX_PAGES = 1000
+
+
+def osv_max_pages():
+    value = os.environ.get("AUDIT_OSV_MAX_PAGES", "")
+    if not value:
+        return DEFAULT_MAX_PAGES
+    if not value.isdigit() or int(value) < 1:
+        raise SystemExit(f"audit: AUDIT_OSV_MAX_PAGES is '{value}', which is no positive whole number; "
+                         f"set the most OSV requests per query, {DEFAULT_MAX_PAGES} by default, or remove it")
+    return int(value)
 ADVISORY = re.compile(r"GHSA(?:-[0-9a-z]{4}){3}|PYSEC-\d{4}-\d+|CVE-\d{4}-\d+")
 KEPT = re.compile(r"^[\s#/*]*SECURITY-WORKAROUND:\s*kept\b")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,8 +56,31 @@ DISTRIBUTIONS = ("import importlib.metadata as m, json; "
                  "print(json.dumps(sorted({(d.metadata['Name'], d.version) for d in m.distributions()})))")
 
 
+ACTIVE = None
+INTERRUPTED = False
+
+
+def interrupted(signum, frame):
+    """A TERM ends the audit. A docker client that waits for a container ends at once, and
+    tests/audit-check.sh removes the container by its label; a build in progress is let finish,
+    so no half-built state is left, and the audit ends after it."""
+    global INTERRUPTED
+    INTERRUPTED = True
+    if ACTIVE != "build":
+        sys.exit(143)
+
+
 def run(*command):
-    result = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
+    global ACTIVE
+    if INTERRUPTED:
+        sys.exit(143)
+    ACTIVE = command[1] if len(command) > 1 else None
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
+    finally:
+        ACTIVE = None
+    if INTERRUPTED:
+        sys.exit(143)
     return result.returncode, result.stdout, result.stderr
 
 
@@ -74,19 +121,64 @@ def get(url):
         return json.load(response)
 
 
+def resolves(entries, name, path):
+    """An entry of the report of npm audit leads to an advisory that can be read: its `via` is a
+    non-empty list with an advisory (an object with an url or a source), or with the name of another
+    entry that leads to one. A reference to an unknown entry, a cycle and an object with neither an
+    url nor a source lead nowhere."""
+    entry = entries.get(name)
+    via = entry.get("via") if isinstance(entry, dict) else None
+    if not isinstance(via, list) or not via:
+        return False
+    for item in via:
+        if isinstance(item, dict):
+            if item.get("url") or item.get("source") is not None:
+                return True
+        elif isinstance(item, str) and item not in path and resolves(entries, item, (*path, name)):
+            return True
+    return False
+
+
 def npm_findings():
     """(package, version, advisory) of every finding of npm audit for the shipped packages."""
     status, _, error = run("docker", "build", "--quiet", "--target", "frontend", "-t", FRONTEND, ".")
     if status:
         raise SystemExit(f"audit: the frontend stage does not build: {error[-1500:]}")
-    _, output, error = run("docker", "run", "--rm", "-w", "/tmp/resolved", "--entrypoint", "npm", FRONTEND,
-                           "audit", "--omit=dev", "--package-lock-only", "--json")
+    # npm audit exits 0 for a clean report and non-zero when it finds vulnerabilities: a non-zero
+    # status with advisories in the report is a finding, one with a clean report is a failure of
+    # npm or docker, and a report without the summary of its counts is incomplete
+    status, output, error = run("docker", "run", *LABELS, "--rm", "-w", "/tmp/resolved", "--entrypoint", "npm", FRONTEND,
+                                "audit", "--omit=dev", "--package-lock-only", "--json")
     try:
         report = json.loads(output)
     except ValueError:
         raise SystemExit(f"audit: npm audit gave no report: {output[-500:]} {error[-1000:]}")
-    _, lock, _ = run("docker", "run", "--rm", "--entrypoint", "cat", FRONTEND, "/tmp/resolved/package-lock.json")
-    packages = json.loads(lock).get("packages", {})
+    if (not isinstance(report, dict) or "error" in report or not isinstance(report.get("vulnerabilities"), dict)
+            or not isinstance(report.get("metadata"), dict)):
+        raise SystemExit(f"audit: npm audit gave no report of vulnerabilities: {output[-500:]} {error[-1000:]}")
+    summary = report["metadata"].get("vulnerabilities")
+    if not isinstance(summary, dict) or not isinstance(summary.get("total"), int) or isinstance(summary.get("total"), bool):
+        raise SystemExit(f"audit: the report of npm audit has no summary of its vulnerability counts: {output[-500:]}")
+    # npm sets the total to the number of the entries it lists (arborist AuditReport.toJSON)
+    if summary["total"] < 0 or summary["total"] != len(report["vulnerabilities"]):
+        raise SystemExit(f"audit: the report of npm audit counts {summary['total']} vulnerabilities and lists "
+                         f"{len(report['vulnerabilities'])}: {output[-500:]}")
+    if status and not report["vulnerabilities"]:
+        raise SystemExit(f"audit: npm audit ended with status {status} and a clean report: {error[-1000:]}")
+    unresolved = [name for name in sorted(report["vulnerabilities"]) if not resolves(report["vulnerabilities"], name, ())]
+    if unresolved:
+        raise SystemExit(f"audit: npm audit lists {', '.join(unresolved)} as vulnerable without an advisory that can be read "
+                         f"(its 'via' is missing, empty or only references that lead to no advisory): {output[-500:]}")
+    status, lock, error = run("docker", "run", *LABELS, "--rm", "--entrypoint", "cat", FRONTEND,
+                              "/tmp/resolved/package-lock.json")
+    if status:
+        raise SystemExit(f"audit: the package-lock.json of the frontend stage cannot be read (status {status}): {error[-1000:]}")
+    try:
+        packages = json.loads(lock)["packages"]
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit(f"audit: the package-lock.json of the frontend stage lists no packages: {lock[-300:]}")
+    if not isinstance(packages, dict):
+        raise SystemExit("audit: the packages of the package-lock.json of the frontend stage are no object")
     findings = []
     for name, vulnerability in sorted(report.get("vulnerabilities", {}).items()):
         versions = sorted({entry.get("version", "?") for path, entry in packages.items()
@@ -100,22 +192,47 @@ def npm_findings():
 
 def python_findings():
     """(package, version, advisory, aliases) of every OSV finding for the distributions of the image."""
-    status, output, error = run("docker", "run", "--rm", "--network", "none", "--entrypoint", PYTHON, IMAGE,
+    status, output, error = run("docker", "run", *LABELS, "--rm", "--network", "none", "--pull=never", "--entrypoint", PYTHON, IMAGE,
                                 "-c", DISTRIBUTIONS)
     if status:
         raise SystemExit(f"audit: the distributions of {IMAGE} cannot be listed: {error[-1000:]}")
     distributions = json.loads(output)
-    answer = post(f"{OSV}/querybatch", {"queries": [{"package": {"name": name, "ecosystem": "PyPI"}, "version": version}
-                                                    for name, version in distributions]})
+    queries = [{"package": {"name": name, "ecosystem": "PyPI"}, "version": version} for name, version in distributions]
+    vulnerabilities = [[] for _ in distributions]
+    # a result that carries a next_page_token has more vulnerabilities on a later page; each such
+    # query is asked again with its token, so every page stays with its distribution
+    pending = list(range(len(distributions)))
+    limit = osv_max_pages()
+    for _ in range(limit):
+        if not pending:
+            break
+        answer = post(f"{OSV}/querybatch", {"queries": [queries[index] for index in pending]})
+        results = answer.get("results") if isinstance(answer, dict) else None
+        if not isinstance(results, list) or len(results) != len(pending):
+            raise SystemExit(f"audit: OSV answered {len(results) if isinstance(results, list) else 'no list of'} results "
+                             f"for {len(pending)} queries about the distributions of {IMAGE}")
+        following = []
+        for index, result in zip(pending, results):
+            vulnerabilities[index].extend(result.get("vulns", []))
+            if result.get("next_page_token"):
+                queries[index] = {**queries[index], "page_token": result["next_page_token"]}
+                following.append(index)
+        pending = following
+    if pending:
+        raise SystemExit(f"audit: OSV still has pages for {len(pending)} distributions of {IMAGE} after {limit} requests per "
+                         "query (AUDIT_OSV_MAX_PAGES), so the observation is incomplete; raise the limit")
     findings = []
-    for (name, version), result in zip(distributions, answer.get("results", [])):
-        for vulnerability in result.get("vulns", []):
+    for (name, version), found in zip(distributions, vulnerabilities):
+        for vulnerability in found:
             details = get(f"{OSV}/vulns/{vulnerability['id']}")
             findings.append((name, version, vulnerability["id"], {vulnerability["id"], *details.get("aliases", [])}))
     return findings
 
 
 def main():
+    if not IMAGE or not FRONTEND:
+        raise SystemExit("audit: E2E_IMAGE and AUDIT_FRONTEND_IMAGE name the images of this checkout; run tests/audit-check.sh")
+    signal.signal(signal.SIGTERM, interrupted)
     known = allowed()
     print(f"==> Dependency audit of {IMAGE}; {len(known)} advisories kept as SECURITY-WORKAROUND", flush=True)
     red = 0

@@ -1,10 +1,14 @@
 """tests/audit.py: only advisories of a kept SECURITY-WORKAROUND marker pass,
 so the advisory of a lost pin turns the audit red."""
 import importlib.util
+import json
+import os
 import pathlib
 import unittest
+from unittest import mock
 
-SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "audit.py"
+# AUDIT_SCRIPT names a copy of the audit, as a negative with one fix taken out does
+SCRIPT = pathlib.Path(os.environ.get("AUDIT_SCRIPT") or pathlib.Path(__file__).resolve().parents[1] / "audit.py")
 spec = importlib.util.spec_from_file_location("audit", SCRIPT)
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
@@ -37,6 +41,179 @@ class Kept(unittest.TestCase):
     def test_an_advisory_no_marker_names_turns_the_audit_red(self):
         new = finding("chromadb", "1.5.9", "GHSA-xph7-9rjv-w5fr")
         self.assertEqual(audit.unexplained([new], audit.kept(MARKERS)), [new])
+
+
+REPORT = {"vulnerabilities": {"left-pad": {"via": [{"url": "https://github.com/advisories/GHSA-aaaa-bbbb-cccc",
+                                                      "source": 1}]}},
+          "metadata": {"vulnerabilities": {"total": 1}}}
+CLEAN = {"vulnerabilities": {}, "metadata": {"vulnerabilities": {"total": 0}}}
+LOCK = {"packages": {"node_modules/left-pad": {"version": "1.0.0"}}}
+
+
+def producers(npm=(1, REPORT), lock=(0, LOCK), python=(0, [["pkg", "1.0"]])):
+    """audit.run as the frontend image and the Python of the image would answer it."""
+    def run(*command):
+        if "npm" in command:
+            return npm[0], json.dumps(npm[1]) if not isinstance(npm[1], str) else npm[1], ""
+        if "cat" in command:
+            return lock[0], json.dumps(lock[1]) if not isinstance(lock[1], str) else lock[1], ""
+        if "build" in command:
+            return 0, "", ""
+        return python[0], json.dumps(python[1]), ""
+    return mock.patch.object(audit, "run", run)
+
+
+class Reports(unittest.TestCase):
+    """The reports of npm and OSV have to be real reports; only then are their findings the audit's."""
+
+    def setUp(self):
+        for name, value in (("IMAGE", "img:1"), ("FRONTEND", "front:1")):
+            patcher = mock.patch.object(audit, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def stops(self, call, text):
+        with self.assertRaises(SystemExit) as stop:
+            call()
+        self.assertIn(text, str(stop.exception))
+
+    def test_a_report_with_an_advisory_and_a_non_zero_status_is_a_finding(self):
+        with producers():
+            self.assertEqual(audit.npm_findings(), [("left-pad", "1.0.0", "GHSA-aaaa-bbbb-cccc", {"GHSA-aaaa-bbbb-cccc"})])
+
+    def test_a_clean_report_is_no_finding(self):
+        with producers(npm=(0, {"vulnerabilities": {}, "metadata": {"vulnerabilities": {"total": 0}}})):
+            self.assertEqual(audit.npm_findings(), [])
+
+    def test_an_error_object_is_no_clean_report(self):
+        with producers(npm=(1, {"error": {"code": "ENOAUDIT", "summary": "no"}})):
+            self.stops(audit.npm_findings, "no report of vulnerabilities")
+
+    def test_json_without_the_shape_of_a_report_is_no_clean_report(self):
+        for body in ({}, [], {"vulnerabilities": []}, {"vulnerabilities": {}}, {"metadata": {}}):
+            with self.subTest(body=body), producers(npm=(0, body)):
+                self.stops(audit.npm_findings, "no report of vulnerabilities")
+
+    def test_a_failed_lock_read_stops_the_audit_whatever_it_printed(self):
+        with producers(lock=(1, LOCK)):
+            self.stops(audit.npm_findings, "cannot be read")
+
+    def test_a_lock_without_packages_stops_the_audit(self):
+        for body in ("{}", "[]", "no json", '{"packages": []}'):
+            with self.subTest(body=body), producers(lock=(0, body)):
+                self.stops(audit.npm_findings, "package-lock.json")
+
+    def test_a_full_answer_of_osv_is_read(self):
+        with producers(), mock.patch.object(audit, "post", return_value={"results": [{"vulns": [{"id": "GHSA-dddd-eeee-ffff"}]}]}), \
+                mock.patch.object(audit, "get", return_value={"aliases": ["CVE-2026-1"]}):
+            self.assertEqual(audit.python_findings(), [("pkg", "1.0", "GHSA-dddd-eeee-ffff", {"GHSA-dddd-eeee-ffff", "CVE-2026-1"})])
+
+    def test_an_answer_with_fewer_results_than_distributions_stops_the_audit(self):
+        with producers(python=(0, [["a", "1"], ["b", "2"]])), mock.patch.object(audit, "post", return_value={"results": [{}]}):
+            self.stops(audit.python_findings, "1 results for 2 queries")
+
+    def test_an_answer_without_results_stops_the_audit(self):
+        for answer in ({}, {"results": None}, [], {"results": {}}):
+            with self.subTest(answer=answer), producers(), mock.patch.object(audit, "post", return_value=answer):
+                self.stops(audit.python_findings, "results for 1 queries")
+
+    def test_a_clean_report_with_a_non_zero_status_is_a_failure_of_npm_or_docker(self):
+        with producers(npm=(1, CLEAN)):
+            self.stops(audit.npm_findings, "ended with status 1 and a clean report")
+
+    def test_a_report_without_the_summary_of_its_counts_is_incomplete(self):
+        for metadata in ({}, {"vulnerabilities": {}}, {"vulnerabilities": []}, {"vulnerabilities": {"total": "0"}}):
+            with self.subTest(metadata=metadata), producers(npm=(0, {"vulnerabilities": {}, "metadata": metadata})):
+                self.stops(audit.npm_findings, "no summary of its vulnerability counts")
+
+    def test_a_total_that_is_a_boolean_or_a_float_is_no_count(self):
+        advisory = {"via": [{"url": "https://github.com/advisories/GHSA-aaaa-bbbb-cccc", "source": 1}]}
+        for total in (True, 1.0):
+            body = {"vulnerabilities": {"left-pad": advisory}, "metadata": {"vulnerabilities": {"total": total}}}
+            with self.subTest(total=total), producers(npm=(1, body)):
+                self.stops(audit.npm_findings, "no summary of its vulnerability counts")
+
+    def test_counts_and_list_that_disagree_are_incomplete(self):
+        for body in ({"vulnerabilities": {}, "metadata": {"vulnerabilities": {"total": 2}}},
+                     {**REPORT, "metadata": {"vulnerabilities": {"total": 0}}}):
+            with self.subTest(body=body), producers(npm=(1, body)):
+                self.stops(audit.npm_findings, "counts")
+
+    def vulnerable(self, entries, total=None):
+        return {"vulnerabilities": entries, "metadata": {"vulnerabilities": {"total": len(entries) if total is None else total}}}
+
+    def test_an_entry_without_an_advisory_that_can_be_read_is_refused_not_dropped(self):
+        advisory = {"url": "https://github.com/advisories/GHSA-aaaa-bbbb-cccc", "source": 1}
+        for name, entries in (("missing via", {"left-pad": {}}),
+                              ("empty via", {"left-pad": {"via": []}}),
+                              ("via that is no list", {"left-pad": {"via": "other"}}),
+                              ("object without url and source", {"left-pad": {"via": [{"title": "x"}]}}),
+                              ("reference to nothing", {"left-pad": {"via": ["absent"]}}),
+                              ("references in a cycle", {"a": {"via": ["b"]}, "b": {"via": ["a"]}}),
+                              ("one entry of two", {"left-pad": {"via": [advisory]}, "other": {}})):
+            with self.subTest(name), producers(npm=(1, self.vulnerable(entries))):
+                self.stops(audit.npm_findings, "without an advisory that can be read")
+
+    def test_a_reference_to_an_entry_with_an_advisory_is_resolved_through_the_chain(self):
+        advisory = {"url": "https://github.com/advisories/GHSA-aaaa-bbbb-cccc", "source": 1}
+        entries = {"a": {"via": ["b"]}, "b": {"via": ["c", advisory]}, "c": {"via": [advisory]}}
+        with producers(npm=(1, self.vulnerable(entries))):
+            found = audit.npm_findings()
+        self.assertEqual([item[0] for item in found], ["b", "c"])
+        self.assertEqual({item[2] for item in found}, {"GHSA-aaaa-bbbb-cccc"})
+
+    def test_a_total_that_is_not_the_number_of_listed_entries_is_refused_with_a_non_zero_status(self):
+        advisory = {"via": [{"url": "https://github.com/advisories/GHSA-aaaa-bbbb-cccc", "source": 1}]}
+        for total in (2, 0, -1):
+            with self.subTest(total=total), producers(npm=(1, self.vulnerable({"left-pad": advisory}, total=total))):
+                self.stops(audit.npm_findings, f"counts {total} vulnerabilities and lists 1")
+
+    def test_a_second_page_of_one_of_two_queries_is_followed_with_its_distribution(self):
+        asked = []
+
+        def post(url, body):
+            asked.append(body)
+            if len(asked) == 1:
+                return {"results": [{}, {"next_page_token": "page-2"}]}
+            return {"results": [{"vulns": [{"id": "GHSA-gggg-hhhh-iiii"}]}]}
+
+        with producers(python=(0, [["a", "1"], ["b", "2"]])), mock.patch.object(audit, "post", side_effect=post), \
+                mock.patch.object(audit, "get", return_value={"aliases": []}):
+            findings = audit.python_findings()
+        self.assertEqual(findings, [("b", "2", "GHSA-gggg-hhhh-iiii", {"GHSA-gggg-hhhh-iiii"})])
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(asked[1]["queries"], [{"package": {"name": "b", "ecosystem": "PyPI"}, "version": "2",
+                                                 "page_token": "page-2"}])
+
+    def test_pages_that_do_not_end_make_the_observation_incomplete(self):
+        with producers(), mock.patch.dict(os.environ, {"AUDIT_OSV_MAX_PAGES": "3"}), \
+                mock.patch.object(audit, "post", return_value={"results": [{"next_page_token": "again"}]}) as post:
+            self.stops(audit.python_findings, "after 3 requests per query (AUDIT_OSV_MAX_PAGES)")
+        self.assertEqual(post.call_count, 3)
+
+    def test_the_default_limit_is_very_high_and_a_lower_one_is_read_from_the_environment(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AUDIT_OSV_MAX_PAGES", None)
+            self.assertEqual(audit.osv_max_pages(), 1000)
+        with mock.patch.dict(os.environ, {"AUDIT_OSV_MAX_PAGES": "7"}):
+            self.assertEqual(audit.osv_max_pages(), 7)
+
+    def test_an_invalid_limit_is_refused_with_its_name_and_value(self):
+        for value in ("0", "-1", "ten", "2.5", " 3"):
+            with self.subTest(value=value), producers(), mock.patch.dict(os.environ, {"AUDIT_OSV_MAX_PAGES": value}), \
+                    mock.patch.object(audit, "post") as post:
+                self.stops(audit.python_findings, f"AUDIT_OSV_MAX_PAGES is '{value}', which is no positive whole number")
+                post.assert_not_called()
+
+    def test_pages_that_end_within_a_lower_limit_are_read_in_full(self):
+        answers = [{"results": [{"next_page_token": "p2"}]}, {"results": [{"vulns": [{"id": "GHSA-jjjj-kkkk-llll"}]}]}]
+        with producers(), mock.patch.dict(os.environ, {"AUDIT_OSV_MAX_PAGES": "2"}), \
+                mock.patch.object(audit, "post", side_effect=answers), mock.patch.object(audit, "get", return_value={}):
+            self.assertEqual(audit.python_findings(), [("pkg", "1.0", "GHSA-jjjj-kkkk-llll", {"GHSA-jjjj-kkkk-llll"})])
+
+    def test_a_failed_listing_of_the_distributions_stops_the_audit_whatever_it_printed(self):
+        with producers(python=(1, [["pkg", "1.0"]])):
+            self.stops(audit.python_findings, "cannot be listed")
 
 
 if __name__ == "__main__":

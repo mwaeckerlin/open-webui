@@ -17,17 +17,14 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-# the tests build and test mwaeckerlin/open-webui:test, so a local run never
-# replaces the published latest on its machine
-export OPEN_WEBUI_TAG="${OPEN_WEBUI_TAG:-test}"
-IMAGE="mwaeckerlin/open-webui:${OPEN_WEBUI_TAG}"
+# the tests build and test open-webui-test:<owner>, the private image of this
+# checkout (tests/image-build.sh, under the lock of its stack); they never build,
+# tag, read or remove mwaeckerlin/open-webui:*, which `npm run build` publishes
+source tests/stack.sh
+IMAGE="${PRIVATE_IMAGE}"
 LABEL="org.mwaeckerlin.open-webui.source"
-# every tracked file the Dockerfile copies from the repository, and the Dockerfile
-mapfile -t SOURCE_FILES < <(git ls-files Dockerfile .dockerignore bin security-overrides.txt security-overrides.json security-downloads.txt)
-OPEN_WEBUI_SOURCE=$(cat "${SOURCE_FILES[@]}" | sha256sum | cut -c1-16)
-export OPEN_WEBUI_SOURCE
 
-GROUPS_IN_ORDER=(build docs compose unit image audit e2e)
+GROUPS_IN_ORDER=(build docs compose stack unprivileged unit image audit e2e)
 NEEDS_IMAGE=(image audit e2e)
 UPGRADE_PATH=false
 FROM="${GROUPS_IN_ORDER[0]}"
@@ -35,8 +32,14 @@ TO="${GROUPS_IN_ORDER[-1]}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --list) printf '%s\n' "${GROUPS_IN_ORDER[@]}"; exit 0 ;;
-        --from) FROM="${2:-}"; shift 2 ;;
-        --to) TO="${2:-}"; shift 2 ;;
+        --from | --to)
+            # a missing value is refused before the shift, which would fail and leave the loop on the same argument
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "tests/run-all.sh: $1 needs a group; usage: tests/run-all.sh [--list] [--from <group>] [--to <group>] [--upgrade-path]" >&2
+                exit 2
+            fi
+            [[ "$1" == --from ]] && FROM="$2" || TO="$2"
+            shift 2 ;;
         # build, unit, image and the upgrade path of e2e, for a change of `start.py --reindex`
         --upgrade-path) UPGRADE_PATH=true; shift ;;
         *) echo "usage: tests/run-all.sh [--list] [--from <group>] [--to <group>] [--upgrade-path]" >&2; exit 2 ;;
@@ -61,13 +64,18 @@ if [[ ${FIRST} -gt ${LAST} ]]; then
     exit 2
 fi
 
-# why the image cannot be tested, or nothing when it is the image of the current files
+# the hash of every tracked file the Dockerfile copies from the repository, and of the
+# Dockerfile, measured before anything is built; a source that cannot be measured stops the run
+BASELINE=$(source_fingerprint) || { echo "tests/run-all.sh: the sources of the image cannot be measured; nothing is built or tested" >&2; exit 1; }
+
+# why the image cannot be tested, or nothing when it is the image of the files as they are now
 image_blocked() {
-    local built
+    local built current
+    current=$(source_fingerprint) || { echo "the current files cannot be measured"; return; }
     built=$(docker image inspect --format "{{index .Config.Labels \"${LABEL}\"}}" "${IMAGE}" 2>/dev/null) \
         || { echo "${IMAGE} does not exist"; return; }
-    [[ "${built}" == "${OPEN_WEBUI_SOURCE}" ]] \
-        || echo "${IMAGE} was built from other files (${LABEL} ${built:-missing}, the current files ${OPEN_WEBUI_SOURCE})"
+    [[ "${built}" == "${current}" ]] \
+        || echo "${IMAGE} was built from other files (${LABEL} ${built:-missing}, the current files ${current})"
 }
 
 FAILED=()
@@ -75,7 +83,6 @@ BLOCKED=()
 BUILD_FAILED=""
 for group in "${GROUPS_IN_ORDER[@]:${FIRST}:$((LAST - FIRST + 1))}"; do
     script="test:${group}"
-    [[ "${group}" == build ]] && script=build
     if [[ " ${NEEDS_IMAGE[*]} " == *" ${group} "* ]]; then
         reason="${BUILD_FAILED:-$(image_blocked)}"
         if [[ -n "${reason}" ]]; then
@@ -86,9 +93,8 @@ for group in "${GROUPS_IN_ORDER[@]:${FIRST}:$((LAST - FIRST + 1))}"; do
     fi
     echo "==> npm run ${script}"
     if [[ "${group}" == build ]]; then
-        # a failed build leaves no older image behind to be tested
-        docker image rm "${IMAGE}" > /dev/null 2>&1
-        npm run --silent build || { FAILED+=(build); BUILD_FAILED="the build of this run failed"; }
+        # the build removes the private image first, so a failed build leaves no older image to be tested
+        npm run --silent "${script}" || { FAILED+=(build); BUILD_FAILED="the build of this run failed"; }
     else
         npm run --silent "${script}" || FAILED+=("${script}")
     fi
@@ -96,6 +102,12 @@ done
 if [[ ${#FAILED[@]} -gt 0 || ${#BLOCKED[@]} -gt 0 ]]; then
     [[ ${#FAILED[@]} -gt 0 ]] && echo "==> red: ${FAILED[*]}"
     [[ ${#BLOCKED[@]} -gt 0 ]] && echo "==> blocked: ${BLOCKED[*]}"
+    exit 1
+fi
+# the verdict holds for the files as they were measured at the start
+FINAL=$(source_fingerprint) || FINAL=""
+if [[ "${FINAL}" != "${BASELINE}" ]]; then
+    echo "==> the files the Dockerfile copies changed during the run (${BASELINE} at the start, ${FINAL:-not measurable} at the end), so no group counts as green"
     exit 1
 fi
 echo "==> every group from ${FROM} to ${TO} green"

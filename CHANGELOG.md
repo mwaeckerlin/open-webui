@@ -1,3 +1,10 @@
+- 2026-12-01 **1.0.11**
+    - The upgrade manual explains partial reindex failures, recovery and the limit of the knowledge-vector completeness check.
+    - Test stacks and image checks use checkout-specific ownership and a shared lock. Cleanup preserves foreign resources. A cleanup failure makes a successful run fail and retains an earlier failure status. Current-image checks use the private build `open-webui-test:<owner>`; upgrade and reference checks retain the released image. The production build keeps its existing tags, and test helpers run unprivileged.
+    - The runner checks source fingerprints before building, before image-dependent groups and after execution. Failed producers cannot pass image or audit checks by printing the expected output; absence probes require Docker status `127`.
+    - Audit cleanup waits for an admitted build, removes invocation-labelled containers by full ID, confirms their removal and removes its private frontend image while retaining the lock and original failure or interruption status. Repeated signals do not interrupt cleanup.
+    - The audit rejects incomplete npm reports, unresolved advisory references and inconsistent vulnerability counts. OSV queries follow every page with its distribution; `AUDIT_OSV_MAX_PAGES` sets a positive per-query request limit, 1000 by default, and pending pages at that limit fail the audit.
+
 - 2026-12-01 **1.0.10**
     - Versions 1.0.8 and 1.0.9 were not published, because their test run failed: upstream's update of a file re-adds it to every knowledge base that holds it, so the test that refused the embeddings of a document did not leave its knowledge base without vectors, and `start.py --reindex` exited 0 as it should. The test now has a knowledge base that the knowledge search cannot embed. The image of 1.0.10 carries the changes of 1.0.8
 

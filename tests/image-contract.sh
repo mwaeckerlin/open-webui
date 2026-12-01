@@ -13,8 +13,9 @@
 
 set -uo pipefail
 
-# the image the tests build, mwaeckerlin/open-webui:test from tests/run-all.sh
-IMAGE="${1:-mwaeckerlin/open-webui:${OPEN_WEBUI_TAG:-latest}}"
+# the image of this checkout that tests/image-build.sh built
+source "$(dirname "$(realpath "$0")")/stack.sh"
+IMAGE="${1:-${PRIVATE_IMAGE}}"
 PYTHON=/opt/open-webui/venv/bin/python
 PASS=0
 FAIL=0
@@ -25,19 +26,80 @@ _fail() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("$1"); echo "  FAIL  $1: $2"; }
 # the last characters of a text, the whole text when it is shorter
 _end() { local text="$1" size="$2"; (( ${#text} > size )) && text="${text: -size}"; printf '%s' "${text}"; }
 
+# every container of this contract carries the owner of the checkout, the run of the machine
+# queue and the label of this invocation, by which the cleanup finds them
+RUN_LABEL="open-webui.e2e-run=$$-${RANDOM}-$(date +%s%N)"
+LABELS=(--label "claude.machine-run=${PACTA_LOCK_HOLDER_MACHINE:-}" --label "${OWNER_LABEL}=${E2E_OWNER}" --label "${RUN_LABEL}")
+
+# the containers of this invocation, found by their label and removed by their checked id with
+# their anonymous volumes; a listing, an id or a removal that fails fails the cleanup
+cleanup() {
+    local listing id status=0
+    if ! listing=$(docker ps -a --quiet --no-trunc --filter "label=${RUN_LABEL}"); then
+        echo "the containers of this contract could not be listed, so they stay" >&2
+        return 1
+    fi
+    for id in ${listing}; do
+        if [[ ! "${id}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "the listing of the containers of this contract holds ${id}, which is no container id" >&2
+            status=1
+            continue
+        fi
+        docker rm -fv "${id}" > /dev/null || status=1
+    done
+    return "${status}"
+}
+# the exit of the script, an interrupt included, removes what the invocation started, keeps the
+# status of the work and turns a green run red when that removal fails
+finish() {
+    local status=$?
+    trap - EXIT
+    if ! cleanup; then
+        echo "the final cleanup failed" >&2
+        [[ ${status} -eq 0 ]] && status=1
+    fi
+    exit "${status}"
+}
+trap finish EXIT
+
+# a program is absent when docker run ends with status 127, the shell status of a
+# command that was not found; any other failure says nothing about the program
 _no_program() {
-    local path="$1" name="$2"
+    local path="$1" name="$2" status
     shift 2
-    if docker run --rm --pull=never --network none --entrypoint "${path}" "${IMAGE}" "$@" > /dev/null 2>&1; then
+    docker run "${LABELS[@]}" --rm --pull=never --network none --entrypoint "${path}" "${IMAGE}" "$@" > /dev/null 2>&1
+    status=$?
+    if [[ ${status} -eq 127 ]]; then
+        _pass "no_${name}"
+    elif [[ ${status} -eq 0 ]]; then
         _fail "no_${name}" "${path} exists — the image is not headless"
     else
-        _pass "no_${name}"
+        _fail "no_${name}" "docker run of ${path} ended with status ${status}, which does not show that it is absent"
     fi
 }
 
-# prints what the Python of the image prints for the given code
+# prints what the Python of the image prints for the given code; a run that fails prints
+# nothing to stdout, so no assertion passes on the output of a failed producer
 _python() {
-    docker run --rm --pull=never --network none --entrypoint "${PYTHON}" "${IMAGE}" -c "$1" 2>&1
+    local output status
+    output=$(docker run "${LABELS[@]}" --rm --pull=never --network none --entrypoint "${PYTHON}" "${IMAGE}" -c "$1" 2>&1)
+    status=$?
+    if [[ ${status} -ne 0 ]]; then
+        echo "docker run of the Python of the image ended with status ${status}: $(_end "${output}" 300)" >&2
+        return "${status}"
+    fi
+    printf '%s\n' "${output}"
+}
+# the same for docker image inspect with a format
+_inspect() {
+    local output status
+    output=$(docker image inspect --format "$1" "${IMAGE}" 2>&1)
+    status=$?
+    if [[ ${status} -ne 0 ]]; then
+        echo "docker image inspect of ${IMAGE} ended with status ${status}: $(_end "${output}" 300)" >&2
+        return "${status}"
+    fi
+    printf '%s\n' "${output}"
 }
 
 echo "==> Image contract: ${IMAGE}"
@@ -68,7 +130,7 @@ else
     _fail "runs_as_somebody_uid_100_gid_1000_with_shared_access" "uid gid groups: ${USER_IDS}"
 fi
 
-VOLUMES=$(docker image inspect --format '{{range $path, $_ := .Config.Volumes}}{{$path}} {{end}}' "${IMAGE}")
+VOLUMES=$(_inspect '{{range $path, $_ := .Config.Volumes}}{{$path}} {{end}}')
 DATA=$(_python 'import os; s = os.stat("/data"); print(os.environ["DATA_DIR"], s.st_uid, os.access("/data", os.W_OK))')
 if [[ "${VOLUMES}" == "/data " && "${DATA}" == "/data 100 True" ]]; then
     _pass "state_in_the_volume_data_writable_for_somebody"
@@ -84,7 +146,9 @@ home = os.environ["SENTENCE_TRANSFORMERS_HOME"]
 tokenizer = AutoTokenizer.from_pretrained(os.environ["RAG_TOKENIZER_MODEL"], cache_dir=home, local_files_only=True)
 encoding = tiktoken.get_encoding(os.environ["TIKTOKEN_ENCODING_NAME"])
 print(len(tokenizer.encode("fishing boats")) > 2, len(encoding.encode("fishing boats")) > 1,
-      not home.startswith("/data"), not os.environ["TIKTOKEN_CACHE_DIR"].startswith("/data"))' | tail -n 1)
+      not home.startswith("/data"), not os.environ["TIKTOKEN_CACHE_DIR"].startswith("/data"))')
+# the last line is the answer, the lines before it are the warnings of the libraries
+TOKENIZERS="${TOKENIZERS##*$'\n'}"
 if [[ "${TOKENIZERS}" == "True True True True" ]]; then
     _pass "tokenizers_baked_in_outside_the_volume"
 else
@@ -247,11 +311,12 @@ else
 fi
 
 # the container starts and Open WebUI answers its health endpoint
-CONTAINER="open-webui-contract-$(printf '%s' "${IMAGE}" | sha256sum | cut -c1-8)"
-docker rm -f "${CONTAINER}" > /dev/null 2>&1
-trap 'docker rm -f "${CONTAINER}" > /dev/null 2>&1' EXIT
+# the container is named by the id docker prints when the start succeeded, so no name of
+# another run is touched; the cleanup of the exit finds it by the label of this invocation
+# when an interrupt comes first, and removes it with its anonymous volume of /data
 STARTED=0
-if docker run -d --pull=never --network none --name "${CONTAINER}" "${IMAGE}" > /dev/null; then
+if CREATED=$(docker run -d "${LABELS[@]}" --pull=never --network none "${IMAGE}" 2> /dev/null) && [[ "${CREATED}" =~ ^[0-9a-f]{64}$ ]]; then
+    CONTAINER="${CREATED}"
     # the first start migrates the database; 300 seconds as the start period of the health check
     for _ in $(seq 1 100); do
         if docker exec "${CONTAINER}" "${PYTHON}" /opt/open-webui/bin/start.py --health > /dev/null 2>&1; then
@@ -261,15 +326,21 @@ if docker run -d --pull=never --network none --name "${CONTAINER}" "${IMAGE}" > 
         [[ "$(docker inspect --format '{{.State.Running}}' "${CONTAINER}")" == true ]] || break
         sleep 3
     done
-fi
-if [[ ${STARTED} -eq 1 ]]; then
-    _pass "starts_and_answers_health"
+    if [[ ${STARTED} -eq 1 ]]; then
+        _pass "starts_and_answers_health"
+    else
+        _fail "starts_and_answers_health" "$(docker logs --tail 20 "${CONTAINER}" 2>&1)"
+    fi
+    if docker rm -fv "${CONTAINER}" > /dev/null 2>&1; then
+        _pass "health_container_removed"
+    else
+        _fail "health_container_removed" "container ${CONTAINER} could not be removed"
+    fi
 else
-    _fail "starts_and_answers_health" "$(docker logs --tail 20 "${CONTAINER}" 2>&1)"
+    _fail "starts_and_answers_health" "the container could not be started"
 fi
-docker rm -f "${CONTAINER}" > /dev/null 2>&1
 
-HEALTH=$(docker image inspect --format '{{json .Config.Healthcheck.Test}}' "${IMAGE}")
+HEALTH=$(_inspect '{{json .Config.Healthcheck.Test}}')
 if [[ "${HEALTH}" == '["CMD","/opt/open-webui/venv/bin/python","/opt/open-webui/bin/start.py","--health"]' ]]; then
     _pass "healthcheck_by_the_launcher"
 else

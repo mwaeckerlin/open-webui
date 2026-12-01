@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/open-webui",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "description": "Docker image of Open WebUI from the latest upstream release: LiteLLM as the only model backend for chat, embeddings and speech to text, sign-in through the trusted header of Authentik, on musl without PyTorch, no telemetry, no shell",
   "scripts": {
     "build": "docker compose build",
@@ -14,8 +14,11 @@
     "test:docs": "bash tests/docs-contract.sh",
     "test:compose": "bash tests/compose-contract.sh",
     "test:unit": "python3 -W error -m unittest discover -s tests/unit -v && node --test tests/unit/package-overrides.test.js",
-    "test:image": "bash tests/image-contract.sh",
-    "test:audit": "python3 tests/audit.py",
+    "test:build": "bash tests/image-build.sh",
+    "test:stack": "bash tests/stack-ownership.sh",
+    "test:unprivileged": "bash tests/unprivileged-contract.sh",
+    "test:image": "bash tests/image-check.sh",
+    "test:audit": "bash tests/audit-check.sh",
     "lock:security": "docker build --target security-lock --output type=local,dest=build/security-lock . && cp build/security-lock/security-overrides.txt security-overrides.txt",
     "test:e2e": "bash tests/run-e2e.sh",
     "test:e2e:previous": "bash tests/run-e2e.sh --previous"
