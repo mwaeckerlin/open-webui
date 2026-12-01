@@ -1,3 +1,6 @@
+- 2026-12-01 **1.0.13**
+    - The frontend build takes ws 8.23.0, which fixes GHSA-37g9-w4hg-h9qr (memory exhaustion by unbounded automatic pong responses), published on 2026-12-01 and found in ws 8.21.0 by the scheduled dependency audit of 1.0.12
+
 - 2026-12-01 **1.0.12**
     - Version 1.0.11 was not published, because its dependency audit found the advisory GHSA-ghv9-86vm-4v8m, published on 2026-12-01, in cross-spawn 7.0.6 of the frontend build. The build takes cross-spawn 7.1.0, the version that fixes it; the image of 1.0.12 carries the changes of 1.0.11
 
