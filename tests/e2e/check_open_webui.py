@@ -13,15 +13,10 @@ are test values of the stack.
                                         found through LiteLLM
     check_open_webui.py upgrade-oidc-only  the container of the reindex has no
                                         header and no password sign-in
-    check_open_webui.py refused-arm     a knowledge base with a document that
-                                        the stand-in is then armed to have
-                                        LiteLLM refuse until the knowledge
-                                        search is embedded
+    check_open_webui.py refused-arm     a knowledge base whose name the stand-in
+                                        is then armed to have LiteLLM refuse
     check_open_webui.py refused-after-a-failed-reindex  the reindex met the
-                                        refusals and the knowledge base lost
-                                        its vectors
-    check_open_webui.py refused-after-the-repeated-reindex  its vectors are
-                                        back
+                                        refusal; the stand-in is disarmed
     check_open_webui.py first           page, health, sign-in with and without
                                         the trusted header, no model for a role
                                         user by default, no sign-up, chat,
@@ -80,11 +75,9 @@ UNKNOWN = "unknown@e2e.test"
 # whisper writes «ask not» or «asked not» for the same sample, depending on the CPU
 SPEECH = re.compile(r"\bask(ed)? not what your country can do for you\b")
 KNOWLEDGE = "Upgrade check"
-# the document of tests/e2e/fixtures/refused.md ends in the marker the stand-in has LiteLLM refuse
+# the marker the stand-in has LiteLLM refuse, in the name of a knowledge base
 REFUSED_MARKER = "E2E-REFUSED-INPUT"
-REFUSED_KNOWLEDGE = "Refused input"
-LIGHTHOUSE = "Faro Rosso"
-LIGHTHOUSE_QUESTION = "What is the lighthouse on the test coast called?"
+REFUSED_KNOWLEDGE = f"Refused {REFUSED_MARKER}"
 
 PASSED = 0
 FAILED = 0
@@ -392,53 +385,26 @@ def refusals(body=None):
     return parsed(text) if status == 200 else {}
 
 
-def lighthouse(token):
-    """The text found in the knowledge base of the refused document."""
-    identifier = next((item.get("id") for item in knowledge_bases(token) if item.get("name") == REFUSED_KNOWLEDGE), "")
-    status, found, text = query(token, [identifier], LIGHTHOUSE_QUESTION)
-    return status, found, text
-
-
-def knowledge_bases(token):
-    status, text, _ = request("GET", URL + "/api/v1/knowledge/", headers=session(token, ADMIN))
-    answer = parsed(text) if status == 200 else {}
-    return [item for item in (answer.get("items", answer) if isinstance(answer, dict) else answer) or []
-            if isinstance(item, dict)]
-
-
 def refused_arm():
-    """A knowledge base with a document, embedded and found, and then the
-    stand-in armed to have LiteLLM refuse every embedding of its text until the
-    knowledge search embeds the name of the knowledge base: the reindex of Open
-    WebUI of the knowledge bases meets the refusals, and the embedding of each
-    file by the command comes after the knowledge search."""
+    """A knowledge base whose name holds the marker, created while LiteLLM
+    still embeds it, and then the stand-in armed to have LiteLLM refuse every
+    embedding that holds the marker: the knowledge search of the reindex cannot
+    embed that knowledge base, while every file embeds."""
     token = signed_in(ADMIN, "E2E Admin")
-    file = upload(token, "refused.md")
-    identifier = knowledge_base(token, REFUSED_KNOWLEDGE, [file.get("id")])
-    status, found, text = lighthouse(token)
-    check("refused_document_found_in_its_knowledge_base_before_the_reindex",
-          bool(identifier) and status == 200 and LIGHTHOUSE in found, f"knowledge {identifier!r}, status {status}: {text[:300]}")
-    armed = refusals({"marker": REFUSED_MARKER, "until": REFUSED_KNOWLEDGE})
-    check("stand_in_armed_to_refuse_the_document_until_the_knowledge_search_is_embedded",
-          armed.get("armed") is True and armed.get("refused") == 0, json.dumps(armed))
+    identifier = knowledge_base(token, REFUSED_KNOWLEDGE, [])
+    check("knowledge_base_with_the_marker_created", bool(identifier), f"knowledge {identifier!r}")
+    armed = refusals({"marker": REFUSED_MARKER})
+    check("stand_in_armed_to_refuse_the_marker", armed.get("armed") is True and armed.get("refused") == 0,
+          json.dumps(armed))
 
 
 def refused_after_a_failed_reindex():
-    """The knowledge base lost its vectors in the reindex, which is why the
-    command failed."""
-    token = signed_in(ADMIN, "E2E Admin")
+    """The reindex met the refusal, which is why the command failed; the stand-in
+    is disarmed for the command that follows."""
     spent = refusals()
-    check("reindex_met_the_refusals_and_reached_the_knowledge_search",
-          spent.get("refused", 0) >= 1 and spent.get("armed") is False, json.dumps(spent))
-    status, found, text = lighthouse(token)
-    check("knowledge_base_without_vectors_after_the_failed_reindex", LIGHTHOUSE not in found, f"status {status}: {text[:300]}")
-
-
-def refused_after_the_repeated_reindex():
-    token = signed_in(ADMIN, "E2E Admin")
-    status, found, text = lighthouse(token)
-    check("knowledge_base_found_again_after_the_repeated_reindex", status == 200 and LIGHTHOUSE in found,
-          f"status {status}: {text[:300]}")
+    check("reindex_met_the_refusal", spent.get("refused", 0) >= 1, json.dumps(spent))
+    disarmed = refusals({"marker": ""})
+    check("stand_in_disarmed", disarmed.get("armed") is False, json.dumps(disarmed))
 
 
 def first():
@@ -580,7 +546,6 @@ def main():
     {"upgrade-before": upgrade_before, "upgrade-after": upgrade_after, "upgrade-reindexed": upgrade_reindexed,
      "upgrade-oidc-only": upgrade_oidc_only, "refused-arm": refused_arm,
      "refused-after-a-failed-reindex": refused_after_a_failed_reindex,
-     "refused-after-the-repeated-reindex": refused_after_the_repeated_reindex,
      "first": first, "database": database, "restarted": restarted}[phase]()
     print(f"==> {phase}: {PASSED} passed, {FAILED} failed", flush=True)
     return 1 if FAILED else 0

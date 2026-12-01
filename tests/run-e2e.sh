@@ -168,32 +168,30 @@ else
     FAIL=1
 fi
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reindexed || FAIL=1
-# a knowledge base whose document LiteLLM refuses to embed while «Reindex» of
-# Open WebUI rebuilds the knowledge bases: it answers true and leaves the
-# knowledge base without the vectors of its document, so the command has to
-# fail, and run again it embeds them
+# a knowledge base whose name LiteLLM refuses to embed: «Reindex» of Open WebUI
+# answers true and leaves it out of the knowledge search, while every file
+# embeds, so the command has to fail, and without the refusal it exits 0
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-arm || FAIL=1
 REINDEX=$(reindex admin@e2e.test)
 STATUS=$?
 echo "${REINDEX}" | sed 's/^/        /'
-if [[ ${STATUS} -ne 0 && "${REINDEX}" == *"4 of 4 files embedded again, 0 without text, 0 failed"* \
-      && "${REINDEX}" == *"knowledge base Refused input"*"holds no vectors"* ]]; then
-    echo "  PASS  reindex_fails_when_a_knowledge_base_loses_the_vectors_of_its_document"
+if [[ ${STATUS} -ne 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* \
+      && "${REINDEX}" == *"the knowledge search holds 1 of 2 knowledge bases"* ]]; then
+    echo "  PASS  reindex_fails_when_the_knowledge_search_lacks_a_knowledge_base"
 else
-    echo "  FAIL  reindex_fails_when_a_knowledge_base_loses_the_vectors_of_its_document: exit ${STATUS}"
+    echo "  FAIL  reindex_fails_when_the_knowledge_search_lacks_a_knowledge_base: exit ${STATUS}"
     FAIL=1
 fi
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-after-a-failed-reindex || FAIL=1
 REINDEX=$(reindex admin@e2e.test)
 STATUS=$?
 echo "${REINDEX}" | sed 's/^/        /'
-if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"4 of 4 files embedded again, 0 without text, 0 failed"* ]]; then
-    echo "  PASS  reindex_run_again_embeds_the_knowledge_base_and_exits_0"
+if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* ]]; then
+    echo "  PASS  reindex_without_the_refusal_embeds_every_knowledge_base_and_exits_0"
 else
-    echo "  FAIL  reindex_run_again_embeds_the_knowledge_base_and_exits_0: exit ${STATUS}"
+    echo "  FAIL  reindex_without_the_refusal_embeds_every_knowledge_base_and_exits_0: exit ${STATUS}"
     FAIL=1
 fi
-E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-after-the-repeated-reindex || FAIL=1
 "${COMPOSE[@]}" logs --no-color upgraded >> "${LOG}" 2>&1
 "${COMPOSE[@]}" rm -sf upgraded > /dev/null 2>&1
 

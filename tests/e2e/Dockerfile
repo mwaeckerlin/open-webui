@@ -4,5 +4,5 @@
 ARG OPEN_WEBUI_IMAGE="mwaeckerlin/open-webui"
 FROM ${OPEN_WEBUI_IMAGE}
 COPY check_open_webui.py stand_in.py /opt/open-webui-tests/
-COPY fixtures/jfk.wav fixtures/harbour.md fixtures/mountain.md fixtures/river.md fixtures/refused.md /opt/open-webui-tests/fixtures/
+COPY fixtures/jfk.wav fixtures/harbour.md fixtures/mountain.md fixtures/river.md /opt/open-webui-tests/fixtures/
 ENTRYPOINT ["/opt/open-webui/venv/bin/python", "/opt/open-webui-tests/check_open_webui.py"]

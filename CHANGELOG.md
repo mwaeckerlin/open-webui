@@ -1,5 +1,8 @@
+- 2026-12-01 **1.0.10**
+    - Versions 1.0.8 and 1.0.9 were not published, because their test run failed: upstream's update of a file re-adds it to every knowledge base that holds it, so the test that refused the embeddings of a document did not leave its knowledge base without vectors, and `start.py --reindex` exited 0 as it should. The test now has a knowledge base that the knowledge search cannot embed. The image of 1.0.10 carries the changes of 1.0.8
+
 - 2026-12-01 **1.0.9**
-    - Version 1.0.8 was not published, because its test run on arm64 failed: the test of the new reindex check refused two embeddings of the document of a knowledge base, which did not reach the rebuild of the knowledge base, so the knowledge base kept its vectors. The test refuses every embedding of the document until the knowledge search embeds the knowledge base. The image of 1.0.9 carries the changes of 1.0.8
+    - Test only: the refusal of the embeddings of a document of a knowledge base lasts until the knowledge search embeds the knowledge base
 
 - 2026-12-01 **1.0.8**
     - The upgrade step `start.py --reindex` exits 1 and names the cause when «Reindex» of Open WebUI answers true but did not finish: when the knowledge search holds fewer knowledge bases than exist, and when the collection of a knowledge base lacks the vectors of its files with text
