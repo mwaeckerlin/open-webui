@@ -1,3 +1,6 @@
+- 2026-12-01 **1.0.12**
+    - Version 1.0.11 was not published, because its dependency audit found the advisory GHSA-ghv9-86vm-4v8m, published on 2026-12-01, in cross-spawn 7.0.6 of the frontend build. The build takes cross-spawn 7.1.0, the version that fixes it; the image of 1.0.12 carries the changes of 1.0.11
+
 - 2026-12-01 **1.0.11**
     - The upgrade manual explains partial reindex failures, recovery and the limit of the knowledge-vector completeness check.
     - Test stacks and image checks use checkout-specific ownership and a shared lock. Cleanup preserves foreign resources. A cleanup failure makes a successful run fail and retains an earlier failure status. Current-image checks use the private build `open-webui-test:<owner>`; upgrade and reference checks retain the released image. The production build keeps its existing tags, and test helpers run unprivileged.
