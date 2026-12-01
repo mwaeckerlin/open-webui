@@ -1,3 +1,6 @@
+- 2026-12-01 **1.0.6**
+    - A push cancels the running pipeline of an earlier commit of the same branch
+
 - 2026-12-01 **1.0.5**
     - The README explains chat, document questions and speech input, with native screenshots from the isolated browser tests and separate administration and development sections.
 
