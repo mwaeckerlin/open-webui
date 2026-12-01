@@ -31,6 +31,9 @@ SOURCE = re.compile(r"<source\b[^>]*>(.*?)</source>", re.S)
 # the question alone
 ATTACHED_FILES = re.compile(r"<attached_files>.*?</attached_files>", re.S)
 RECORDED = []
+# the embedding inputs the stand-in has LiteLLM refuse: POST /e2e/refusals arms
+# a marker for that many refusals, tests/e2e/litellm/refuse.py asks per request
+REFUSALS = {"marker": "", "left": 0, "refused": 0}
 LOCK = threading.Lock()
 
 
@@ -93,6 +96,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/e2e/requests":
             with LOCK:
                 return self.reply(200, list(RECORDED))
+        if self.path == "/e2e/refusals":
+            with LOCK:
+                return self.reply(200, dict(REFUSALS))
         self.record()
         if self.path.rstrip("/").endswith("/models"):
             return self.reply(200, {"object": "list", "data": [
@@ -110,6 +116,18 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 RECORDED.append(body)
             return self.reply(200, {"recorded": True})
+        if self.path == "/e2e/refusals":
+            with LOCK:
+                REFUSALS.update(marker=str(body.get("marker", "")), left=int(body.get("times", 0)), refused=0)
+                return self.reply(200, dict(REFUSALS))
+        if self.path == "/e2e/refuse":
+            with LOCK:
+                hit = bool(REFUSALS["marker"]) and REFUSALS["left"] > 0 \
+                    and any(REFUSALS["marker"] in text for text in body.get("inputs") or [])
+                if hit:
+                    REFUSALS["left"] -= 1
+                    REFUSALS["refused"] += 1
+                return self.reply(200, {"refuse": hit})
         self.record()
         if not self.path.rstrip("/").endswith("/chat/completions"):
             return self.reply(404, {"error": {"message": f"no route {self.path}"}})

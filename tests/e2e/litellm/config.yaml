@@ -1,8 +1,9 @@
 # The models Open WebUI expects from LiteLLM under the names of the image
 # defaults, each served by a model server of the test stack. LiteLLM accepts
-# only the key in LITELLM_MASTER_KEY and records every call at the stand-in.
+# only the key in LITELLM_MASTER_KEY, records every call at the stand-in and
+# refuses the embeddings the stand-in is armed for.
 litellm_settings:
-  callbacks: ["record.proxy_handler_instance"]
+  callbacks: ["record.proxy_handler_instance", "refuse.proxy_handler_instance"]
 model_list:
   - model_name: stand-in-model
     litellm_params:

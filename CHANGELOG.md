@@ -1,3 +1,6 @@
+- 2026-12-01 **1.0.8**
+    - The upgrade step `start.py --reindex` exits 1 and names the cause when «Reindex» of Open WebUI answers true but did not finish: when the knowledge search holds fewer knowledge bases than exist, and when the collection of a knowledge base lacks the vectors of its files with text
+
 - 2026-12-01 **1.0.7**
     - A push never cancels a run that a person started by hand
 

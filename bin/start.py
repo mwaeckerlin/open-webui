@@ -86,6 +86,10 @@ WITHOUT_EFFECT = {
 # validity of the token of the reindex, which stays in this process
 TOKEN_VALIDITY = datetime.timedelta(hours=6)
 REINDEX_CALLS = ("/api/v1/knowledge/reindex", "/api/v1/knowledge/metadata/reindex", "/api/v1/memories/reindex")
+# the check of the vectors of a knowledge base: a search of its collection that
+# returns up to that many chunks; a collection with more is checked for vectors alone
+VERIFY_QUERY = "reindex"
+VERIFY_RESULTS = 100000
 
 
 def read_text(path, what):
@@ -277,14 +281,16 @@ def call(base, method, path, headers, body=None, timeout=3600):
 def stored_records(email, backend=BACKEND_DIRECTORY):
     """The role of the account of email, None without one, the id of every
     stored file of every user, read through the models of Open WebUI from its
-    database, whatever BYPASS_ADMIN_ACCESS_CONTROL says, and, for an active
-    administrator, his session token, signed by the function Open WebUI issues
-    its own tokens with, from the secret key of the server."""
+    database, whatever BYPASS_ADMIN_ACCESS_CONTROL says, for an active
+    administrator his session token, signed by the function Open WebUI issues
+    its own tokens with, from the secret key of the server, and every knowledge
+    base as (id, name, ids of its files), as «Reindex» of Open WebUI reads them."""
     import asyncio
     if backend not in sys.path:
         sys.path.insert(0, backend)
     from open_webui.models.auths import Auths
     from open_webui.models.files import Files
+    from open_webui.models.knowledge import Knowledges
     from open_webui.models.users import Users
     from open_webui.utils.auth import create_token
 
@@ -292,15 +298,50 @@ def stored_records(email, backend=BACKEND_DIRECTORY):
         user = await Users.get_user_by_email(email.lower())
         files = [file.id for file in await Files.get_files()]
         if user is None or user.role != "admin":
-            return (user.role if user else None), files, None
+            return (user.role if user else None), files, None, []
         auth = await Auths.get_auth_by_id(user.id)
         if auth is None or not auth.active:
             raise SystemExit(f"start: the account {email} is not active; name the e-mail address of an active administrator")
         token = create_token({"id": user.id, "typ": "automation", "session_stamp": auth.session_stamp},
                              expires_delta=TOKEN_VALIDITY)
-        return user.role, files, token
+        knowledge = [(base.id, base.name, [file.id for file in await Knowledges.get_files_by_id(base.id)])
+                     for base in await Knowledges.get_knowledge_bases()]
+        return user.role, files, token, knowledge
 
     return asyncio.run(read())
+
+
+def unfinished(path, answer):
+    """What a call of «Reindex» answered that says it did not finish, or an empty text."""
+    if path == REINDEX_CALLS[0] and answer is not True:
+        return f"{path} answered {json.dumps(answer)} instead of true"
+    if path == REINDEX_CALLS[1]:
+        total, success = (answer.get("total"), answer.get("success")) if isinstance(answer, dict) else (None, None)
+        if not isinstance(total, int) or not isinstance(success, int):
+            return f"{path} answered {json.dumps(answer)} instead of the counts total and success"
+        if success < total:
+            return (f"the knowledge search holds {success} of {total} knowledge bases; "
+                    "the log of Open WebUI names the others with «Failed to embed knowledge base»")
+    return ""
+
+
+def missing_vectors(base, headers, identifier, name, expected):
+    """What the collection of a knowledge base lacks of the vectors of the
+    files in it that have text, as texts; an empty list when it holds them."""
+    label = f"knowledge base {name} ({identifier})"
+    try:
+        answer = call(base, "POST", "/api/v1/retrieval/query/doc", headers,
+                      {"collection_name": identifier, "query": VERIFY_QUERY, "k": VERIFY_RESULTS, "hybrid": False})
+    except (Refused, OSError, ValueError) as error:
+        return [f"{label} cannot be checked: {error}"]
+    chunks = ((answer or {}).get("metadatas") or [[]])[0] if isinstance(answer, dict) else []
+    if not chunks:
+        return [f"{label} holds no vectors; files with text in it: {len(expected)}"]
+    if len(chunks) >= VERIFY_RESULTS:
+        return []
+    found = {chunk.get("file_id") for chunk in chunks if isinstance(chunk, dict)}
+    absent = [file_id for file_id in expected if file_id not in found]
+    return [f"{label} lacks the vectors of file {', file '.join(absent)}"] if absent else []
 
 
 def reindex(email, base=f"http://127.0.0.1:{PORT}", records=stored_records):
@@ -312,22 +353,28 @@ def reindex(email, base=f"http://127.0.0.1:{PORT}", records=stored_records):
     three calls of «Reindex» in Admin Panel, Settings, Documents rebuild the
     knowledge bases, their metadata and the memories; every file of every
     user, the files attached to chats among them, is then embedded again from
-    its stored text, as «Save» of its indexed text in the page does. A file
-    that fails is named, the others go on, and the exit is 1; a second run
-    embeds everything again."""
-    role, files, token = records(email)
+    its stored text, as «Save» of its indexed text in the page does. «Reindex»
+    answers true whatever failed in it, so the counts of the knowledge search
+    are read and the collection of every knowledge base is searched for the
+    vectors of its files. A file that fails, a knowledge base that is not
+    embedded or lacks vectors is named, the others go on, and the exit is 1; a
+    second run embeds everything again."""
+    role, files, token, knowledge = records(email)
     if role is None:
         raise SystemExit(f"start: no account has the e-mail address {email}; name the address of an administrator")
     if role != "admin":
         raise SystemExit(f"start: {email} is no administrator; name the e-mail address of an administrator")
     headers = {"Authorization": f"Bearer {token}"}
+    problems = []
     try:
         for path in REINDEX_CALLS:
-            call(base, "POST", path, headers)
-            print(f"start: {path} done", flush=True)
+            problem = unfinished(path, call(base, "POST", path, headers))
+            print(f"start: {path} {'incomplete' if problem else 'done'}", flush=True)
+            if problem:
+                problems.append(problem)
     except (Refused, OSError, ValueError) as error:
         raise SystemExit(f"start: the reindex at {base} stopped, run it again: {error}")
-    embedded, empty, failed = 0, 0, []
+    embedded, empty, failed, with_vectors = 0, 0, [], set()
     for identifier in files:
         try:
             content = call(base, "GET", f"/api/v1/files/{identifier}/data/content", headers).get("content") or ""
@@ -336,15 +383,24 @@ def reindex(email, base=f"http://127.0.0.1:{PORT}", records=stored_records):
                 continue
             call(base, "POST", f"/api/v1/files/{identifier}/data/content/update", headers, {"content": content})
             embedded += 1
+            with_vectors.add(identifier)
         except (Refused, OSError, ValueError, AttributeError) as error:
             failed.append(f"file {identifier}: {error}")
     print(f"start: {embedded} of {len(files)} files embedded again, {empty} without text, {len(failed)} failed",
           flush=True)
     for failure in failed:
         print(f"start: {failure}", flush=True)
-    if failed:
+    # «Reindex» answers true whatever failed in it, and the files above go into
+    # their own collections, so the collection of every knowledge base is read back
+    for identifier, name, members in knowledge:
+        expected = [member for member in members if member in with_vectors]
+        if expected:
+            problems.extend(missing_vectors(base, headers, identifier, name, expected))
+    for problem in problems:
+        print(f"start: {problem}", flush=True)
+    if failed or problems:
         print("start: run --reindex again; it embeds every file anew", flush=True)
-    return 1 if failed else 0
+    return 1 if failed or problems else 0
 
 
 def health(url=f"http://127.0.0.1:{PORT}/health", timeout=5):

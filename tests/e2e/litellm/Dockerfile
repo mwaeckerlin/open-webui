@@ -3,7 +3,7 @@
 # mwaeckerlin/litellm is not published on Docker Hub, so the pipeline could not
 # pull it.
 FROM ghcr.io/berriai/litellm:main-stable
-COPY config.yaml record.py /etc/litellm/
+COPY config.yaml record.py refuse.py /etc/litellm/
 # the UI copy LiteLLM writes when it runs without root
 RUN install -d -o nonroot -g nonroot -m 755 /home/nonroot /var/lib/litellm /var/lib/litellm/ui /var/lib/litellm/assets
 ENV HOME=/home/nonroot \

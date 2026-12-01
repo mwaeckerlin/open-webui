@@ -13,6 +13,14 @@ are test values of the stack.
                                         found through LiteLLM
     check_open_webui.py upgrade-oidc-only  the container of the reindex has no
                                         header and no password sign-in
+    check_open_webui.py refused-arm     a knowledge base with a document that
+                                        the stand-in is then armed to have
+                                        LiteLLM refuse twice
+    check_open_webui.py refused-after-a-failed-reindex  the reindex met both
+                                        refusals and the knowledge base lost
+                                        its vectors
+    check_open_webui.py refused-after-the-repeated-reindex  its vectors are
+                                        back
     check_open_webui.py first           page, health, sign-in with and without
                                         the trusted header, no model for a role
                                         user by default, no sign-up, chat,
@@ -71,6 +79,11 @@ UNKNOWN = "unknown@e2e.test"
 # whisper writes «ask not» or «asked not» for the same sample, depending on the CPU
 SPEECH = re.compile(r"\bask(ed)? not what your country can do for you\b")
 KNOWLEDGE = "Upgrade check"
+# the document of tests/e2e/fixtures/refused.md ends in the marker the stand-in has LiteLLM refuse
+REFUSED_MARKER = "E2E-REFUSED-INPUT"
+REFUSED_KNOWLEDGE = "Refused input"
+LIGHTHOUSE = "Faro Rosso"
+LIGHTHOUSE_QUESTION = "What is the lighthouse on the test coast called?"
 
 PASSED = 0
 FAILED = 0
@@ -372,6 +385,58 @@ def upgrade_oidc_only():
           f"status {status}: {text[:300]}")
 
 
+def refusals(body=None):
+    """The state of the refusals of the stand-in, armed with body."""
+    status, text, _ = request("POST" if body is not None else "GET", STAND_IN + "/e2e/refusals", body)
+    return parsed(text) if status == 200 else {}
+
+
+def lighthouse(token):
+    """The text found in the knowledge base of the refused document."""
+    identifier = next((item.get("id") for item in knowledge_bases(token) if item.get("name") == REFUSED_KNOWLEDGE), "")
+    status, found, text = query(token, [identifier], LIGHTHOUSE_QUESTION)
+    return status, found, text
+
+
+def knowledge_bases(token):
+    status, text, _ = request("GET", URL + "/api/v1/knowledge/", headers=session(token, ADMIN))
+    answer = parsed(text) if status == 200 else {}
+    return [item for item in (answer.get("items", answer) if isinstance(answer, dict) else answer) or []
+            if isinstance(item, dict)]
+
+
+def refused_arm():
+    """A knowledge base with a document, embedded and found, and then the
+    stand-in armed to have LiteLLM refuse the next two embeddings of its text:
+    in the reindex of Open WebUI the knowledge base of that document meets
+    them, and the embedding of the document by the command comes after."""
+    token = signed_in(ADMIN, "E2E Admin")
+    file = upload(token, "refused.md")
+    identifier = knowledge_base(token, REFUSED_KNOWLEDGE, [file.get("id")])
+    status, found, text = lighthouse(token)
+    check("refused_document_found_in_its_knowledge_base_before_the_reindex",
+          bool(identifier) and status == 200 and LIGHTHOUSE in found, f"knowledge {identifier!r}, status {status}: {text[:300]}")
+    armed = refusals({"marker": REFUSED_MARKER, "times": 2})
+    check("stand_in_armed_to_refuse_two_embeddings", armed.get("left") == 2 and armed.get("refused") == 0, json.dumps(armed))
+
+
+def refused_after_a_failed_reindex():
+    """The knowledge base lost its vectors in the reindex, which is why the
+    command failed."""
+    token = signed_in(ADMIN, "E2E Admin")
+    spent = refusals()
+    check("reindex_met_the_two_refusals_it_was_armed_for", spent.get("refused") == 2 and spent.get("left") == 0, json.dumps(spent))
+    status, found, text = lighthouse(token)
+    check("knowledge_base_without_vectors_after_the_failed_reindex", LIGHTHOUSE not in found, f"status {status}: {text[:300]}")
+
+
+def refused_after_the_repeated_reindex():
+    token = signed_in(ADMIN, "E2E Admin")
+    status, found, text = lighthouse(token)
+    check("knowledge_base_found_again_after_the_repeated_reindex", status == 200 and LIGHTHOUSE in found,
+          f"status {status}: {text[:300]}")
+
+
 def first():
     status, text, _ = request("GET", URL + "/")
     check("page_served", status == 200 and "<title>Open WebUI</title>" in text, f"status {status}: {text[:200]}")
@@ -509,7 +574,10 @@ def restarted():
 def main():
     phase = sys.argv[1]
     {"upgrade-before": upgrade_before, "upgrade-after": upgrade_after, "upgrade-reindexed": upgrade_reindexed,
-     "upgrade-oidc-only": upgrade_oidc_only, "first": first, "database": database, "restarted": restarted}[phase]()
+     "upgrade-oidc-only": upgrade_oidc_only, "refused-arm": refused_arm,
+     "refused-after-a-failed-reindex": refused_after_a_failed_reindex,
+     "refused-after-the-repeated-reindex": refused_after_the_repeated_reindex,
+     "first": first, "database": database, "restarted": restarted}[phase]()
     print(f"==> {phase}: {PASSED} passed, {FAILED} failed", flush=True)
     return 1 if FAILED else 0
 

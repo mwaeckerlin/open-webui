@@ -294,9 +294,14 @@ class Reindex(unittest.TestCase):
 
     TOKEN = "t0ken-of-the-administrator"
 
-    def serve(self, files=(("f1", "harbour text"), ("f2", ""), ("f3", "river text")), broken=()):
+    def serve(self, files=(("f1", "harbour text"), ("f2", ""), ("f3", "river text")), broken=(),
+              metadata=(("total", 2), ("success", 2)), reindexed=True, vectors=None, unreadable=()):
+        """vectors: the file ids of the chunks in the collection of each
+        knowledge base; a collection that is not in it does not exist, and one
+        in unreadable answers with an error."""
         calls = []
         stored = dict(files)
+        vectors = vectors or {}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def answer(self, status, body):
@@ -323,6 +328,15 @@ class Reindex(unittest.TestCase):
                     return self.answer(401, {"detail": "Not authenticated"})
                 if self.path.endswith("/data/content/update") and "fail" in body["content"]:
                     return self.answer(500, {"detail": "Failed to process indexed text."})
+                if self.path == "/api/v1/knowledge/reindex":
+                    return self.answer(200, reindexed)
+                if self.path == "/api/v1/knowledge/metadata/reindex":
+                    return self.answer(200, dict(metadata))
+                if self.path == "/api/v1/retrieval/query/doc":
+                    if body["collection_name"] in unreadable:
+                        return self.answer(400, {"detail": "Error querying knowledge base"})
+                    chunks = vectors.get(body["collection_name"])
+                    return self.answer(200, None if chunks is None else {"metadatas": [[{"file_id": file} for file in chunks]]})
                 return self.answer(200, True)
 
             def log_message(self, *arguments):
@@ -337,7 +351,7 @@ class Reindex(unittest.TestCase):
     def test_knowledge_memories_and_every_file_of_every_user_are_embedded_again(self):
         base, calls, files = self.serve()
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(start.reindex("Admin@Example.com", base, lambda email: ("admin", files, self.TOKEN)), 0)
+            self.assertEqual(start.reindex("Admin@Example.com", base, lambda email: ("admin", files, self.TOKEN, [])), 0)
         posts = [(path, body) for method, path, _, body in calls if method == "POST"]
         self.assertEqual(posts, [
             ("/api/v1/knowledge/reindex", None),
@@ -354,7 +368,7 @@ class Reindex(unittest.TestCase):
     def test_a_file_that_fails_is_named_and_the_others_go_on(self):
         base, calls, files = self.serve(files=(("f1", "fail"), ("f2", "river text"), ("f3", "x")), broken=("f3",))
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(start.reindex("admin@example.com", base, lambda email: ("admin", files, self.TOKEN)), 1)
+            self.assertEqual(start.reindex("admin@example.com", base, lambda email: ("admin", files, self.TOKEN, [])), 1)
         self.assertIn(("POST", "/api/v1/files/f2/data/content/update", None, {"content": "river text"}), calls)
         lines = str(printed.call_args_list)
         self.assertIn("1 of 3 files embedded again, 0 without text, 2 failed", lines)
@@ -362,22 +376,92 @@ class Reindex(unittest.TestCase):
         self.assertIn("file f3:", lines)
         self.assertIn("run --reindex again", lines)
 
+    KNOWLEDGE = [("kb1", "Harbour", ["f1", "f2", "f3"]), ("kb2", "Empty", [])]
+
+    def reindex_knowledge(self, **served):
+        base, calls, files = self.serve(**served)
+        with mock.patch("builtins.print") as printed:
+            status = start.reindex("admin@example.com", base,
+                                   lambda email: ("admin", files, self.TOKEN, self.KNOWLEDGE))
+        return status, calls, str(printed.call_args_list)
+
+    def test_a_knowledge_base_that_holds_the_vectors_of_its_files_with_text_passes(self):
+        status, calls, lines = self.reindex_knowledge(vectors={"kb1": ["f1", "f3"]})
+        self.assertEqual(status, 0)
+        # the file without text has no vectors to expect, and a knowledge base without files is not searched
+        searches = [body for method, path, _, body in calls if path == "/api/v1/retrieval/query/doc"]
+        self.assertEqual(searches, [{"collection_name": "kb1", "query": start.VERIFY_QUERY,
+                                     "k": start.VERIFY_RESULTS, "hybrid": False}])
+        self.assertNotIn(self.TOKEN, lines)
+
+    def test_a_shortfall_in_the_knowledge_search_fails_it_and_every_file_is_still_embedded(self):
+        status, calls, lines = self.reindex_knowledge(metadata=(("total", 2), ("success", 1)),
+                                                      vectors={"kb1": ["f1", "f3"]})
+        self.assertEqual(status, 1)
+        self.assertIn("the knowledge search holds 1 of 2 knowledge bases", lines)
+        self.assertIn("Failed to embed knowledge base", lines)
+        self.assertIn("/api/v1/knowledge/metadata/reindex incomplete", lines)
+        self.assertIn("2 of 3 files embedded again, 1 without text, 0 failed", lines)
+        self.assertIn("run --reindex again", lines)
+
+    def test_an_answer_of_the_knowledge_reindex_that_is_not_true_fails_it(self):
+        status, _, lines = self.reindex_knowledge(reindexed=False, vectors={"kb1": ["f1", "f3"]})
+        self.assertEqual(status, 1)
+        self.assertIn("/api/v1/knowledge/reindex answered false instead of true", lines)
+
+    def test_an_answer_of_the_knowledge_search_without_counts_fails_it(self):
+        status, _, lines = self.reindex_knowledge(metadata=(("done", True),), vectors={"kb1": ["f1", "f3"]})
+        self.assertEqual(status, 1)
+        self.assertIn('answered {"done": true} instead of the counts total and success', lines)
+
+    def test_a_knowledge_base_without_a_collection_fails_it(self):
+        status, _, lines = self.reindex_knowledge()
+        self.assertEqual(status, 1)
+        self.assertIn("knowledge base Harbour (kb1) holds no vectors; files with text in it: 2", lines)
+        self.assertIn("run --reindex again", lines)
+
+    def test_a_knowledge_base_that_lacks_the_vectors_of_one_file_names_it(self):
+        status, _, lines = self.reindex_knowledge(vectors={"kb1": ["f1", "f1"]})
+        self.assertEqual(status, 1)
+        self.assertIn("knowledge base Harbour (kb1) lacks the vectors of file f3", lines)
+        self.assertNotIn("lacks the vectors of file f1", lines)
+
+    def test_a_file_that_failed_is_not_expected_in_its_knowledge_base_again(self):
+        base, calls, files = self.serve(files=(("f1", "fail"), ("f3", "river text")), vectors={"kb1": ["f3"]})
+        with mock.patch("builtins.print") as printed:
+            status = start.reindex("admin@example.com", base,
+                                   lambda email: ("admin", files, self.TOKEN, [("kb1", "Harbour", ["f1", "f3"])]))
+        self.assertEqual(status, 1)
+        self.assertIn("1 of 2 files embedded again, 0 without text, 1 failed", str(printed.call_args_list))
+        self.assertNotIn("lacks the vectors", str(printed.call_args_list))
+
+    def test_a_search_that_returns_all_it_may_proves_no_file_missing(self):
+        with mock.patch.object(start, "VERIFY_RESULTS", 2):
+            status, _, lines = self.reindex_knowledge(vectors={"kb1": ["f1", "f1"]})
+        self.assertEqual(status, 0)
+        self.assertNotIn("lacks the vectors", lines)
+
+    def test_a_knowledge_base_that_cannot_be_searched_fails_it_with_the_answer(self):
+        status, _, lines = self.reindex_knowledge(unreadable=("kb1",))
+        self.assertEqual(status, 1)
+        self.assertIn("knowledge base Harbour (kb1) cannot be checked: POST /api/v1/retrieval/query/doc answered 400", lines)
+
     def test_an_open_webui_that_does_not_answer_ends_in_a_message(self):
         with self.assertRaises(SystemExit) as stop:
-            start.reindex("admin@example.com", "http://127.0.0.1:9", lambda email: ("admin", ["f1"], self.TOKEN))
+            start.reindex("admin@example.com", "http://127.0.0.1:9", lambda email: ("admin", ["f1"], self.TOKEN, []))
         self.assertIn("run it again", str(stop.exception))
 
     def test_an_unknown_address_stops_it_before_any_sign_in(self):
         base, calls, _ = self.serve()
         with self.assertRaises(SystemExit) as stop:
-            start.reindex("nobody@example.com", base, lambda email: (None, ["f1"], None))
+            start.reindex("nobody@example.com", base, lambda email: (None, ["f1"], None, []))
         self.assertIn("no account has the e-mail address nobody@example.com", str(stop.exception))
         self.assertEqual(calls, [])
 
     def test_a_user_who_is_no_administrator_stops_it_before_any_sign_in(self):
         base, calls, _ = self.serve()
         with self.assertRaises(SystemExit) as stop:
-            start.reindex("user@example.com", base, lambda email: ("user", ["f1"], None))
+            start.reindex("user@example.com", base, lambda email: ("user", ["f1"], None, []))
         self.assertIn("user@example.com is no administrator", str(stop.exception))
         self.assertEqual(calls, [])
 
@@ -386,7 +470,7 @@ class Reindex(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ENABLE_PASSWORD_AUTH": "false", "ENABLE_LOGIN_FORM": "false"}, clear=False), \
                 mock.patch("builtins.print"):
             os.environ.pop("WEBUI_AUTH_TRUSTED_EMAIL_HEADER", None)
-            self.assertEqual(start.reindex("admin@example.com", base, lambda email: ("admin", files, self.TOKEN)), 0)
+            self.assertEqual(start.reindex("admin@example.com", base, lambda email: ("admin", files, self.TOKEN, [])), 0)
         self.assertNotIn("/api/v1/auths/signin", [path for _, path, _, _ in calls])
 
     def backend(self, active=True):
@@ -410,6 +494,15 @@ class Reindex(unittest.TestCase):
             "    async def get_files(self):\n"
             "        return [File('of-the-admin'), File('of-a-role-user')]\n"
             "Files = Table()\n")
+        (package / "models" / "knowledge.py").write_text(
+            "class Base:\n    def __init__(self, id, name):\n        self.id, self.name = id, name\n"
+            "class File:\n    def __init__(self, id):\n        self.id = id\n"
+            "class Table:\n"
+            "    async def get_knowledge_bases(self):\n"
+            "        return [Base('kb1', 'Harbour'), Base('kb2', 'Empty')]\n"
+            "    async def get_files_by_id(self, id):\n"
+            "        return [File('of-the-admin')] if id == 'kb1' else []\n"
+            "Knowledges = Table()\n")
         (package / "models" / "auths.py").write_text(
             "class Auth:\n    session_stamp = 'stamp-of-a1'\n    active = " + repr(active) + "\n"
             "class Table:\n"
@@ -425,12 +518,13 @@ class Reindex(unittest.TestCase):
 
     def test_the_records_come_from_the_models_of_open_webui(self):
         backend = self.backend()
-        role, files, _ = start.stored_records("Admin@Example.com", backend)
+        role, files, _, knowledge = start.stored_records("Admin@Example.com", backend)
         self.assertEqual((role, files), ("admin", ["of-the-admin", "of-a-role-user"]))
+        self.assertEqual(knowledge, [("kb1", "Harbour", ["of-the-admin"]), ("kb2", "Empty", [])])
         self.assertEqual(start.stored_records("nobody@example.com", backend)[0], None)
 
     def test_the_token_of_an_administrator_is_made_with_the_token_function_of_open_webui(self):
-        role, _, token = start.stored_records("admin@example.com", self.backend())
+        role, _, token, _ = start.stored_records("admin@example.com", self.backend())
         self.assertEqual(role, "admin")
         self.assertEqual(token, "a1|automation|stamp-of-a1|" + str(start.TOKEN_VALIDITY.total_seconds()))
         self.assertLessEqual(start.TOKEN_VALIDITY, start.datetime.timedelta(hours=24))

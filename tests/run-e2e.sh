@@ -168,6 +168,31 @@ else
     FAIL=1
 fi
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reindexed || FAIL=1
+# a knowledge base whose document LiteLLM refuses to embed twice: «Reindex» of
+# Open WebUI answers true and leaves the knowledge base without the vectors of
+# its document, so the command has to fail, and run again it embeds them
+E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-arm || FAIL=1
+REINDEX=$(reindex admin@e2e.test)
+STATUS=$?
+echo "${REINDEX}" | sed 's/^/        /'
+if [[ ${STATUS} -ne 0 && "${REINDEX}" == *"4 of 4 files embedded again, 0 without text, 0 failed"* \
+      && "${REINDEX}" == *"knowledge base Refused input"*"holds no vectors"* ]]; then
+    echo "  PASS  reindex_fails_when_a_knowledge_base_loses_the_vectors_of_its_document"
+else
+    echo "  FAIL  reindex_fails_when_a_knowledge_base_loses_the_vectors_of_its_document: exit ${STATUS}"
+    FAIL=1
+fi
+E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-after-a-failed-reindex || FAIL=1
+REINDEX=$(reindex admin@e2e.test)
+STATUS=$?
+echo "${REINDEX}" | sed 's/^/        /'
+if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"4 of 4 files embedded again, 0 without text, 0 failed"* ]]; then
+    echo "  PASS  reindex_run_again_embeds_the_knowledge_base_and_exits_0"
+else
+    echo "  FAIL  reindex_run_again_embeds_the_knowledge_base_and_exits_0: exit ${STATUS}"
+    FAIL=1
+fi
+E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-after-the-repeated-reindex || FAIL=1
 "${COMPOSE[@]}" logs --no-color upgraded >> "${LOG}" 2>&1
 "${COMPOSE[@]}" rm -sf upgraded > /dev/null 2>&1
 
