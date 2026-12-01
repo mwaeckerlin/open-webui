@@ -168,9 +168,10 @@ else
     FAIL=1
 fi
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reindexed || FAIL=1
-# a knowledge base whose document LiteLLM refuses to embed twice: «Reindex» of
-# Open WebUI answers true and leaves the knowledge base without the vectors of
-# its document, so the command has to fail, and run again it embeds them
+# a knowledge base whose document LiteLLM refuses to embed while «Reindex» of
+# Open WebUI rebuilds the knowledge bases: it answers true and leaves the
+# knowledge base without the vectors of its document, so the command has to
+# fail, and run again it embeds them
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-arm || FAIL=1
 REINDEX=$(reindex admin@e2e.test)
 STATUS=$?

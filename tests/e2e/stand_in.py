@@ -32,8 +32,9 @@ SOURCE = re.compile(r"<source\b[^>]*>(.*?)</source>", re.S)
 ATTACHED_FILES = re.compile(r"<attached_files>.*?</attached_files>", re.S)
 RECORDED = []
 # the embedding inputs the stand-in has LiteLLM refuse: POST /e2e/refusals arms
-# a marker for that many refusals, tests/e2e/litellm/refuse.py asks per request
-REFUSALS = {"marker": "", "left": 0, "refused": 0}
+# a marker, which every input that holds it meets until an input holds `until`;
+# tests/e2e/litellm/refuse.py asks per request
+REFUSALS = {"marker": "", "until": "", "armed": False, "refused": 0}
 LOCK = threading.Lock()
 
 
@@ -118,14 +119,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"recorded": True})
         if self.path == "/e2e/refusals":
             with LOCK:
-                REFUSALS.update(marker=str(body.get("marker", "")), left=int(body.get("times", 0)), refused=0)
+                marker, until = str(body.get("marker", "")), str(body.get("until", ""))
+                REFUSALS.update(marker=marker, until=until, armed=bool(marker and until), refused=0)
                 return self.reply(200, dict(REFUSALS))
         if self.path == "/e2e/refuse":
             with LOCK:
-                hit = bool(REFUSALS["marker"]) and REFUSALS["left"] > 0 \
-                    and any(REFUSALS["marker"] in text for text in body.get("inputs") or [])
+                texts = body.get("inputs") or []
+                if REFUSALS["armed"] and any(REFUSALS["until"] in text for text in texts):
+                    REFUSALS["armed"] = False
+                hit = REFUSALS["armed"] and any(REFUSALS["marker"] in text for text in texts)
                 if hit:
-                    REFUSALS["left"] -= 1
                     REFUSALS["refused"] += 1
                 return self.reply(200, {"refuse": hit})
         self.record()

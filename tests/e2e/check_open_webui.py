@@ -15,8 +15,9 @@ are test values of the stack.
                                         header and no password sign-in
     check_open_webui.py refused-arm     a knowledge base with a document that
                                         the stand-in is then armed to have
-                                        LiteLLM refuse twice
-    check_open_webui.py refused-after-a-failed-reindex  the reindex met both
+                                        LiteLLM refuse until the knowledge
+                                        search is embedded
+    check_open_webui.py refused-after-a-failed-reindex  the reindex met the
                                         refusals and the knowledge base lost
                                         its vectors
     check_open_webui.py refused-after-the-repeated-reindex  its vectors are
@@ -407,17 +408,19 @@ def knowledge_bases(token):
 
 def refused_arm():
     """A knowledge base with a document, embedded and found, and then the
-    stand-in armed to have LiteLLM refuse the next two embeddings of its text:
-    in the reindex of Open WebUI the knowledge base of that document meets
-    them, and the embedding of the document by the command comes after."""
+    stand-in armed to have LiteLLM refuse every embedding of its text until the
+    knowledge search embeds the name of the knowledge base: the reindex of Open
+    WebUI of the knowledge bases meets the refusals, and the embedding of each
+    file by the command comes after the knowledge search."""
     token = signed_in(ADMIN, "E2E Admin")
     file = upload(token, "refused.md")
     identifier = knowledge_base(token, REFUSED_KNOWLEDGE, [file.get("id")])
     status, found, text = lighthouse(token)
     check("refused_document_found_in_its_knowledge_base_before_the_reindex",
           bool(identifier) and status == 200 and LIGHTHOUSE in found, f"knowledge {identifier!r}, status {status}: {text[:300]}")
-    armed = refusals({"marker": REFUSED_MARKER, "times": 2})
-    check("stand_in_armed_to_refuse_two_embeddings", armed.get("left") == 2 and armed.get("refused") == 0, json.dumps(armed))
+    armed = refusals({"marker": REFUSED_MARKER, "until": REFUSED_KNOWLEDGE})
+    check("stand_in_armed_to_refuse_the_document_until_the_knowledge_search_is_embedded",
+          armed.get("armed") is True and armed.get("refused") == 0, json.dumps(armed))
 
 
 def refused_after_a_failed_reindex():
@@ -425,7 +428,8 @@ def refused_after_a_failed_reindex():
     command failed."""
     token = signed_in(ADMIN, "E2E Admin")
     spent = refusals()
-    check("reindex_met_the_two_refusals_it_was_armed_for", spent.get("refused") == 2 and spent.get("left") == 0, json.dumps(spent))
+    check("reindex_met_the_refusals_and_reached_the_knowledge_search",
+          spent.get("refused", 0) >= 1 and spent.get("armed") is False, json.dumps(spent))
     status, found, text = lighthouse(token)
     check("knowledge_base_without_vectors_after_the_failed_reindex", LIGHTHOUSE not in found, f"status {status}: {text[:300]}")
 
