@@ -1,3 +1,6 @@
+- 2026-12-01 **1.0.14**
+    - The frontend build takes cross-spawn and ws at the fixed version or later (`>=7.1.0`, `>=8.23.0`) instead of exactly those versions, so newer releases are used and the advisory floor stays
+
 - 2026-12-01 **1.0.13**
     - The frontend build takes ws 8.23.0, which fixes GHSA-37g9-w4hg-h9qr (memory exhaustion by unbounded automatic pong responses), published on 2026-12-01 and found in ws 8.21.0 by the scheduled dependency audit of 1.0.12
 
