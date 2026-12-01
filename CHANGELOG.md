@@ -1,4 +1,5 @@
-# Changelog
+- 2026-12-01 **1.0.5**
+    - The README explains chat, document questions and speech input, with native screenshots from the isolated browser tests and separate administration and development sections.
 
 - 2026-11-30 **1.0.4**
     - The upgrade step `start.py --reindex <e-mail of an administrator>` works with every sign-in mode: a deployment that signs in through OpenID Connect alone, with the password sign-in and the login form switched off and no trusted header, can run it now, and it still refuses an unknown address and a user who is no administrator

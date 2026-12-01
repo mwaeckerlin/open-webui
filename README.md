@@ -1,16 +1,44 @@
-# Open WebUI Docker Image
+# Open WebUI
 
-[mwaeckerlin/open-webui] runs [Open WebUI], the chat interface for language models, with LiteLLM as its only model backend: LiteLLM answers the chat, embeds the documents and transcribes the speech input. Users sign in through the trusted header of Authentik, the key of LiteLLM comes as a Docker secret, and the container needs nothing but LiteLLM, so it starts and works without internet access and reports nothing to anybody.
+[mwaeckerlin/open-webui] runs [Open WebUI] with LiteLLM for chat, document embeddings and speech transcription. Ask questions about attached documents, dictate messages and sign in through Authentik.
+
+LiteLLM supplies the models, so the WebUI container needs no local model or internet connection. Its key comes from a Docker secret. The image disables update checks, community sharing and library telemetry; the [offline operation](#offline-operation) section describes the bundled resources and the remaining local startup probe.
+
+![Document answers](doc/screenshots/documents.png)
+
+The native browser capture shows a document question and its sources in the isolated test stack. The demonstration chat model supplies the answer; LiteLLM serves the embeddings used to find the source.
 
 Each build takes the latest release of Open WebUI. The image carries no PyTorch and no local model; it is built on [mwaeckerlin/python-build] with Alpine and musl and ships on [mwaeckerlin/scratch] without a shell or package manager, at 1.87GB instead of the 3.78GB of version 1.0.0 (`docker image inspect` on amd64, 2026-11-30).
 
 All features are listed in [FEATURES.md](FEATURES.md), all tests in [TESTS.md](TESTS.md), the design in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Usage
+- [Use](#use) covers chat, document questions and speech input.
+- [Administration](#administration) covers installation, configuration, access, upgrades and operation.
+- [Development](#development) covers builds and tests.
+
+## Use
 
 A user opens the address of the service. Authentik asks for his login, and Open WebUI signs him in from the headers Authentik adds, without a page of its own. The first user becomes administrator, so the operator signs in first; every later one starts with the role `user`. A user of the role `user` sees a model of LiteLLM only after an administrator granted him access to it, or when the operator sets `BYPASS_MODEL_ACCESS_CONTROL=true`.
 
+### Chat
+
+Choose an available model, enter a message in the chat input and send it. If the model list is empty, an administrator must grant access to a model or enable the deployment's shared model access. Chat history is stored in the service's data volume.
+
+### Documents
+
+Attach the files to the message and wait until their processing indicators finish before sending a question. Open the sources below the answer to inspect the retrieved documents. Plain-text files and PDFs with a text layer work with the image's document readers. Scanned PDFs require the administrator to enable [OCR](#ocr).
+
+### Speech input
+
+Use the microphone control, record the message and confirm the recording. LiteLLM transcribes it into the chat input. Review or edit the text, then send it as a message.
+
+![Speech input](doc/screenshots/speech.png)
+
+The native browser capture shows a transcript produced through LiteLLM in the isolated test stack.
+
 ## Administration
+
+### Installation
 
 With Docker Compose, [docker-compose.yml](docker-compose.yml) reads the key of LiteLLM from the environment variable `OPEN_WEBUI_LITELLM_KEY` of the shell that starts it and hands it to the container as the secret file `/run/secrets/open_webui_litellm_key`:
 
@@ -34,7 +62,7 @@ secrets:
 - **Port:** Open WebUI listens on port 8080 at the root path. The compose file publishes it as port 8092 on every address of the host, or on the address `BIND_ADDRESS` names.
 - **Health:** `http://<service>:8080/health`; the image checks it itself.
 
-### Environment Variables
+### Configuration
 
 The image sets the variables below; every other setting of Open WebUI is an environment variable as well, listed in the upstream [configuration reference].
 
@@ -58,7 +86,7 @@ The image sets the variables below; every other setting of Open WebUI is an envi
 | `ENABLE_SIGNUP` | `false` | The sign-up with a password stays closed; the header still creates every new user |
 | `DEFAULT_USER_ROLE` | `user` | Role of a new user; upstream's default `pending` would make every new user wait for an administrator |
 | `BYPASS_MODEL_ACCESS_CONTROL` | `false` | `true` shows every model of LiteLLM to every user; with `false` a user of the role `user` sees a model only after an administrator granted him access |
-| `ENABLE_PERSISTENT_CONFIG` | `false` | Open WebUI takes its settings from the environment at every start, see [Settings at Start](#settings-at-start) |
+| `ENABLE_PERSISTENT_CONFIG` | `false` | Open WebUI takes its settings from the environment at every start, see [Settings at startup](#settings-at-startup) |
 | `WEBUI_SECRET_KEY_FILE` | *(empty)* | File with the key that signs the sessions, a Docker secret; without it the start generates one into `/data/.webui_secret_key` once and reuses it |
 | `WEBUI_URL` | *(empty)* | Public address of the service, such as `https://ai.example.com:8092`, for links Open WebUI builds itself |
 | `WEBUI_AUTH_SIGNOUT_REDIRECT_URL` | *(empty)* | Page after the sign-out, such as the sign-out of Authentik; without it the page signs the user in again from the header |
@@ -110,13 +138,13 @@ A model of another provider, or one served in the cluster, takes the same `model
 
 A request LiteLLM cannot answer ends in a message on the page. An embedding model it does not offer shows the status 400 and the address `<RAG_OPENAI_API_BASE_URL>/embeddings` when a document is attached. A speech model it does not offer shows the answer of LiteLLM, which names the model, when a recording is confirmed. While LiteLLM does not answer, an attached document shows «Cannot connect to host» with its address, a recording shows «Error transcribing chunk: Open WebUI: Server Connection Error», and a message sent shows «Model '' was not found». The log of Open WebUI names the address of LiteLLM for each of them.
 
-### Keys From Files
+### Keys from files
 
 For every variable `NAME_FILE` whose `NAME` is a variable Open WebUI reads, the start reads the file and sets `NAME` for Open WebUI alone; the file variable itself is removed. `docker inspect` and the compose stack show only the path of the key; the key itself stands in the process environment of the server. The build lists the variables Open WebUI reads from its source into `/opt/open-webui/variables.txt` and stops when it cannot. Every other `NAME_FILE` stays as it is: `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` or `SSL_CERT_FILE` for the libraries, `LDAP_CA_CERT_FILE` for Open WebUI, which reads it as a path. A variable set both ways stops the start with an error that names it, and so does a file that is missing, empty or no UTF-8 text.
 
 The generated session key is written to a temporary file in `/data` and linked to `.webui_secret_key`, so a second container starting on the same volume reads either nothing or the whole key; an existing key file is limited to its owner, mode 600.
 
-### Settings at Start
+### Settings at startup
 
 Open WebUI writes the key, the address of LiteLLM and every other setting into its database `webui.db` at the first start, and by default the database wins at every later start, so a changed secret or address in the environment would have no effect. The image sets `ENABLE_PERSISTENT_CONFIG=false`: Open WebUI then reads every setting from the environment and writes none into the database, so the key of LiteLLM never lands in the volume, and a changed secret or address takes effect at the next start. A setting changed in the admin panel applies until the container restarts; a setting that should last belongs in the environment.
 
@@ -150,7 +178,7 @@ With `CONTENT_EXTRACTION_ENGINE=tika`, Tika also reads Office documents, EPUB an
 
 `apache/tika:latest-full` is the one foreign image the compose file runs in production: no image of the family carries Tika, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-### Local Models
+### Local models
 
 The image leaves out PyTorch, sentence-transformers, faster-whisper with ctranslate2, onnxruntime, opencv and the models of version 1.0.0; LiteLLM embeds and transcribes instead. What upstream runs with these packages is therefore not there:
 
@@ -162,7 +190,7 @@ The image leaves out PyTorch, sentence-transformers, faster-whisper with ctransl
 
 A setting that only the local models served stops the start with a message that names the variable, its value and what to set instead: an empty `RAG_EMBEDDING_ENGINE` or `AUDIO_STT_ENGINE`, and `PDF_EXTRACT_IMAGES=true` without Tika. `AUXILIARY_EMBEDDING_MODEL`, `WHISPER_MODEL` and `WHISPER_MODEL_DIR` have no effect any more; the start names each one still set in a warning. The [Upgrade](#upgrade) lists them.
 
-### Behind Traefik and Authentik
+### Traefik and Authentik
 
 The forwardAuth middleware of Authentik must list both headers in `authResponseHeaders`, so Traefik replaces a header the client sends itself:
 
@@ -181,7 +209,7 @@ Authentik's own example adds `trustForwardHeader: true`; that is only right for 
 
 A request with a session token and a header that names another user is refused with 401.
 
-## Security
+### Security
 
 Open WebUI trusts the headers of every request that reaches port 8080. Whoever reaches that port directly sends `X-authentik-email` with the address of the administrator and is signed in as administrator. An administrator can add tools and functions in Python, which Open WebUI runs: that is code execution as uid 100 inside the container, and that code reads the key of LiteLLM from the process environment. The compose file publishes port 8092 on every address of the host; set `BIND_ADDRESS`, or close the port in the firewall, so that only Traefik reaches the service.
 
@@ -191,7 +219,7 @@ Upstream accepts a sign-up with a password while no user exists, whatever `ENABL
 
 `CORS_ALLOW_ORIGIN` is `*` in upstream's `config.py`, and `main.py` passes it to the CORS middleware with `allow_credentials=True`, so a page of any other site may send requests with credentials and read the answers. The cookie `token` is `SameSite=Lax` by upstream's default (`WEBUI_SESSION_COOKIE_SAME_SITE`), so a browser does not send it on such requests, and the token in the local storage of the page stays out of reach of other sites. Set `CORS_ALLOW_ORIGIN` to the public address, such as `https://ai.example.com:8092`, to allow that origin alone.
 
-### Security Workarounds
+#### Security workarounds
 
 This section is the register of the workarounds. Each one has a `SECURITY-WORKAROUND:` marker in [security-overrides.in](security-overrides.in) with its advisories, the version, the fixing condition, the condition of its removal and its review date; `tests/docs-contract.sh` turns red once a review date has passed, and `tests/audit.py` (`npm run test:audit`) turns red when `npm audit --omit=dev` of the frontend or OSV for the Python packages of the image finds an advisory that no marker starting with `kept` names; an advisory whose fix a marker raises turns it red as well, as when a pin is lost. The Python packages are pinned with the hashes of every distribution in [security-overrides.txt](security-overrides.txt), which `npm run lock:security` writes from `security-overrides.in`; the build installs them with `--require-hashes` and stops when one no longer fits the others (`uv pip check`). The npm packages stand in [security-overrides.json](security-overrides.json), each at one version, so the lock npm writes carries the integrity of that version; xlsx comes from SheetJS's own address, which names its version. [security-downloads.txt](security-downloads.txt) lists every file the build downloads outside a registry with its SHA-256 or SHA-512, which the build checks: xlsx, and the files of the tokenizer of `RAG_TOKENIZER_MODEL` at one revision of the Hub. tiktoken checks the SHA-256 it carries for its encoding.
 
@@ -210,7 +238,7 @@ The audit does not cover the Alpine packages the image carries, ffmpeg, pandoc a
 
 All markers carry the review date 2026-12-29.
 
-## Upgrade
+### Upgrade
 
 Every build takes the latest release of Open WebUI at build time, and the published image follows each release within the hourly check of the workflow. Open WebUI migrates its database at the start; back up `/data` before a new image starts. The release in the image is the version that `/api/version` answers.
 
@@ -240,13 +268,13 @@ Version 1.0.1 embeds the documents through LiteLLM instead of the local model al
 
 Coming from upstream's image, whose data lies in `/app/backend/data` and whose secret key lies in `/app/backend/.webui_secret_key` outside its volume: copy the content of the old data directory into the volume `/data`, give it to uid 100, and copy the old key into `/data/.webui_secret_key` or every user signs in again. Settings made in the admin panel of the old image are not read any more, because `ENABLE_PERSISTENT_CONFIG=false`; set them in the environment.
 
-## Offline Operation
+### Offline operation
 
-The container needs LiteLLM and nothing else. The tokenizer of `sentence-transformers/all-MiniLM-L6-v2` for the text splitter «Token (Transformers)» and the tokenizer `cl100k_base` are part of the image, as are Pyodide and its packages for the code interpreter in the browser, ffmpeg for speech input and pandoc for rst, epub and odt documents.
+Chat, embeddings and speech input use LiteLLM; OCR additionally requires the optional Tika service. The tokenizer of `sentence-transformers/all-MiniLM-L6-v2` for the text splitter «Token (Transformers)» and the tokenizer `cl100k_base` are part of the image, as are Pyodide and its packages for the code interpreter in the browser, ffmpeg for speech input and pandoc for rst, epub and odt documents.
 
 The end-to-end test starts the image on a network without internet access, with LiteLLM and its model servers on the same network, signs in, chats, attaches documents and records speech in the page and through the API; it asserts that the page requests nothing from another host and that the log of the container names no failed request to the outside. The one connection attempt at start goes to the Ollama ports 11434 and 12434 on `localhost`, which Open WebUI probes even with `ENABLE_OLLAMA_API=false`, with a timeout of one second.
 
-## Base Path
+### Base path
 
 The image serves at the root of its port and not below a path such as `/open-webui`; the cluster gives it a port of its own, 8092. Open WebUI cannot be made to work reliably below a base path; the figures were measured at release v0.13.5:
 

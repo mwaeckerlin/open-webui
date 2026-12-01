@@ -1,4 +1,4 @@
-# Architecture of the Open WebUI Image
+# Open WebUI architecture
 
 | Entry | Value |
 | --- | --- |
@@ -9,7 +9,7 @@
 
 ## 1. Introduction and Goals
 
-The image runs Open WebUI as the chat interface of a coder cluster: Authentik signs the users in, LiteLLM answers every model request, the chat as the embeddings of documents and the transcription of speech, and the container needs nothing else.
+The image runs Open WebUI for chat, document questions and speech input. Authentik authenticates users; LiteLLM handles chat completion, document embeddings and speech transcription. The optional Apache Tika service extracts text from scanned documents.
 
 ### 1.1 Requirements Overview
 
@@ -50,7 +50,7 @@ chat --> auth : sign-out, without\nWEBUI_AUTH_SIGNOUT_REDIRECT_URL
 | --- | --- | --- |
 | Secret keys | the key of LiteLLM stands not in the container configuration and not in the database | F3 |
 | Configuration from the environment | a changed key or address applies at the next start, to the chat, the embeddings and the speech | F4, F12, F13 |
-| Offline | start, page, chat, documents and speech work with LiteLLM as the only partner, nothing reports to a third party | F7 |
+| Offline | startup, pages, chat, document embeddings and speech work through the configured LiteLLM endpoint without internet access from the WebUI container; scanned documents can use the local Tika service | F7 |
 | No privileges, small | uid 100, no shell, no package manager, no PyTorch and no local model | F8 |
 | Current | each build takes the latest release of Open WebUI | F10 |
 
@@ -107,7 +107,7 @@ image --> litellm : OpenAI API with the Bearer key:\n/v1/chat/completions,\n/v1/
 
 - The image runs upstream's backend and frontend unchanged; what differs from upstream's image lies in the Dockerfile, the environment and the start `bin/start.py`, which replaces upstream's `start.sh` and execs uvicorn without a shell.
 - Every setting comes from the environment: `ENABLE_PERSISTENT_CONFIG=false` makes Open WebUI read every setting from it at each start and write none into its database.
-- Every secret comes from a file: the start reads `NAME_FILE` into `NAME` where `NAME` is a variable Open WebUI reads; the build lists those variables from the source.
+- Secrets can come from files: the startup program reads `NAME_FILE` into `NAME` where `NAME` is a variable Open WebUI reads; the build lists those variables from the source.
 - LiteLLM does all the model work: `RAG_EMBEDDING_ENGINE=openai` and `AUDIO_STT_ENGINE=openai`, and the start gives the embeddings and the speech input the address and the key of the chat. The image carries no PyTorch and no model, only the tokenizers of the text splitters, and every switch of Open WebUI and its libraries that would download or report is off.
 
 ## 5. Building Block View
