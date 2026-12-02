@@ -1,3 +1,6 @@
+- 2026-12-02 **1.0.15**
+    - Version 1.0.14 was not published, because the dependency audit of its run found the advisory GHSA-25mm-r35j-6hgm, published on 2026-12-01, in tar 7.5.22 of the frontend build. The build takes tar 8.0.0 or later, the version that fixes it; the image of 1.0.15 carries the changes of 1.0.14
+
 - 2026-12-01 **1.0.14**
     - The frontend build takes cross-spawn and ws at the fixed version or later (`>=7.1.0`, `>=8.23.0`) instead of exactly those versions, so newer releases are used and the advisory floor stays
 
