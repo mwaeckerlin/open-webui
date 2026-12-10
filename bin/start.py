@@ -36,11 +36,12 @@ no shell in between.
     start.py --health                    exit 0 when Open WebUI answers /health
     start.py --list-variables SRC OUT    write the variables the Python source
                                          below SRC reads into OUT, for the build
-    start.py --reindex EMAIL             in the running container: embed every
+    start.py --reindex                   in the running container: embed every
                                          knowledge base, memory and file again,
-                                         as the administrator EMAIL, with every
-                                         sign-in mode of Open WebUI
+                                         as the oldest active administrator,
+                                         with every sign-in mode of Open WebUI
 """
+import collections
 import datetime
 import json
 import os
@@ -278,35 +279,45 @@ def call(base, method, path, headers, body=None, timeout=3600):
         raise Refused(f"{method} {path} answered {error.code}: {detail}")
 
 
-def stored_records(email, backend=BACKEND_DIRECTORY):
-    """The role of the account of email, None without one, the id of every
-    stored file of every user, read through the models of Open WebUI from its
-    database, whatever BYPASS_ADMIN_ACCESS_CONTROL says, for an active
-    administrator his session token, signed by the function Open WebUI issues
-    its own tokens with, from the secret key of the server, and every knowledge
-    base as (id, name, ids of its files), as «Reindex» of Open WebUI reads them."""
+Records = collections.namedtuple("Records", "administrator accounts administrators files memories token knowledge")
+
+
+def stored_records(backend=BACKEND_DIRECTORY):
+    """What the reindex reads through the models of Open WebUI from its
+    database, whatever BYPASS_ADMIN_ACCESS_CONTROL says: the e-mail address of
+    the oldest active administrator, None without one, the number of accounts
+    and of administrators, the id of every stored file of every user, the
+    number of memories of all users, the session token of that administrator,
+    signed by the function Open WebUI issues its own tokens with, from the
+    secret key of the server, and every knowledge base as (id, name, ids of its
+    files), as «Reindex» of Open WebUI reads them. Every administrator may run
+    «Reindex» and it covers every user, so the oldest one keeps the choice the
+    same from one run to the next."""
     import asyncio
     if backend not in sys.path:
         sys.path.insert(0, backend)
     from open_webui.models.auths import Auths
     from open_webui.models.files import Files
     from open_webui.models.knowledge import Knowledges
+    from open_webui.models.memories import Memories
     from open_webui.models.users import Users
     from open_webui.utils.auth import create_token
 
     async def read():
-        user = await Users.get_user_by_email(email.lower())
+        accounts = (await Users.get_users())["users"]
+        administrators = sorted((user for user in accounts if user.role == "admin"),
+                                key=lambda user: (user.created_at, user.id))
         files = [file.id for file in await Files.get_files()]
-        if user is None or user.role != "admin":
-            return (user.role if user else None), files, None, []
-        auth = await Auths.get_auth_by_id(user.id)
-        if auth is None or not auth.active:
-            raise SystemExit(f"start: the account {email} is not active; name the e-mail address of an active administrator")
-        token = create_token({"id": user.id, "typ": "automation", "session_stamp": auth.session_stamp},
-                             expires_delta=TOKEN_VALIDITY)
+        memories = len(await Memories.get_memories() or [])
         knowledge = [(base.id, base.name, [file.id for file in await Knowledges.get_files_by_id(base.id)])
                      for base in await Knowledges.get_knowledge_bases()]
-        return user.role, files, token, knowledge
+        for user in administrators:
+            auth = await Auths.get_auth_by_id(user.id)
+            if auth is not None and auth.active:
+                token = create_token({"id": user.id, "typ": "automation", "session_stamp": auth.session_stamp},
+                                     expires_delta=TOKEN_VALIDITY)
+                return Records(user.email, len(accounts), len(administrators), files, memories, token, knowledge)
+        return Records(None, len(accounts), len(administrators), files, memories, None, knowledge)
 
     return asyncio.run(read())
 
@@ -344,12 +355,31 @@ def missing_vectors(base, headers, identifier, name, expected):
     return [f"{label} lacks the vectors of file {', file '.join(absent)}"] if absent else []
 
 
-def reindex(email, base=f"http://127.0.0.1:{PORT}", records=stored_records):
+def without_administrator(records):
+    """Why the reindex cannot run without an active administrator, and what the
+    operator does about it; an empty text when there is nothing to embed."""
+    if not records.accounts:
+        if not (records.files or records.memories or records.knowledge):
+            return ""
+        return (f"start: Open WebUI holds {len(records.files)} files, {len(records.knowledge)} knowledge bases and "
+                f"{records.memories} memories but no account, and the reindex needs an active administrator; "
+                "sign in once, which makes the first account an administrator, and run --reindex again")
+    if not records.administrators:
+        return (f"start: none of the {records.accounts} accounts of Open WebUI is an administrator, and the reindex "
+                "needs an active one; set the column role of one account in the table user of the database to admin "
+                "and run --reindex again")
+    return (f"start: none of the {records.administrators} administrators of Open WebUI is active, and the reindex "
+            "needs an active one; set the column active of one of them in the table auth of the database to true "
+            "and run --reindex again")
+
+
+def reindex(base=f"http://127.0.0.1:{PORT}", records=stored_records):
     """Embed every stored document again with the embedding model of now.
 
-    The account of email must exist as an administrator in the database, so
+    The token is that of the oldest active administrator in the database, so
     the reindex creates no account, and it needs no sign-in mode of Open
-    WebUI: its token comes from the database and the secret key. The
+    WebUI: its token comes from the database and the secret key. Without any
+    account, file, memory or knowledge base there is nothing to embed. The
     three calls of «Reindex» in Admin Panel, Settings, Documents rebuild the
     knowledge bases, their metadata and the memories; every file of every
     user, the files attached to chats among them, is then embedded again from
@@ -359,12 +389,17 @@ def reindex(email, base=f"http://127.0.0.1:{PORT}", records=stored_records):
     vectors of its files. A file that fails, a knowledge base that is not
     embedded or lacks vectors is named, the others go on, and the exit is 1; a
     second run embeds everything again."""
-    role, files, token, knowledge = records(email)
-    if role is None:
-        raise SystemExit(f"start: no account has the e-mail address {email}; name the address of an administrator")
-    if role != "admin":
-        raise SystemExit(f"start: {email} is no administrator; name the e-mail address of an administrator")
-    headers = {"Authorization": f"Bearer {token}"}
+    stored = records()
+    if stored.administrator is None:
+        problem = without_administrator(stored)
+        if problem:
+            raise SystemExit(problem)
+        print("start: Open WebUI holds no account, no file, no memory and no knowledge base; there is nothing to embed",
+              flush=True)
+        return 0
+    print(f"start: the reindex runs as the administrator {stored.administrator}", flush=True)
+    files, knowledge = stored.files, stored.knowledge
+    headers = {"Authorization": f"Bearer {stored.token}"}
     problems = []
     try:
         for path in REINDEX_CALLS:
@@ -422,12 +457,15 @@ def main():
         return health()
     if arguments[:1] == ["--list-variables"] and len(arguments) == 3:
         return list_variables(arguments[1], arguments[2])
-    if arguments[:1] == ["--reindex"] and len(arguments) == 2:
+    if arguments[:1] == ["--reindex"]:
+        if len(arguments) > 1:
+            raise SystemExit(f"start: --reindex takes no argument any more, it runs as the oldest active "
+                             f"administrator; remove {' '.join(arguments[1:])} from the command")
         # the settings of the server for the models of Open WebUI: its secrets,
         # a DATABASE_URL_FILE among them, and the session key it stored, which
         # Open WebUI requires at import
         os.environ.update(secret_key(secrets_from_files(dict(os.environ), known_variables())))
-        return reindex(arguments[1])
+        return reindex()
     environment = check_settings(dict(os.environ))
     environment = secret_key(litellm_for_documents_and_speech(secrets_from_files(environment, known_variables())))
     os.chdir(BACKEND_DIRECTORY)

@@ -1,3 +1,10 @@
+- 2026-12-10 **1.0.16**
+    - The frontend build takes dompurify 3.5.0 or later, which fixes the advisories GHSA-qm7q-q8h9-jg8q and GHSA-hrxw-jjj6-2g2j, published on 2026-12-03, in dompurify 3.4.17; since then the dependency audit stopped every build of 1.0.15
+    - The frontend build takes @rollup/plugin-commonjs 28.0.0 or later, which needs no glob, so the dependencies of the frontend no longer carry glob 8.1.0 with the advisory GHSA-c6wh-w8c3-cv3g, published on 2026-12-04; glob fixes it only in 14.0.6 and publishes no fixed glob 8
+    - The upgrade step that embeds every document anew through LiteLLM takes no e-mail address any more: it runs as the oldest active administrator and names that account in its output. A command that still passes an address stops and says to remove it. Without any account and without any stored file, memory or knowledge base it reports that there is nothing to embed; without an active administrator it stops and names the cause and what the operator can do
+    - The image build no longer stops at the list of left-out packages: upstream's lock does not list numba any more, so it is removed from `LEFT_OUT_PACKAGES`
+    - The image builds with Open WebUI 0.14.0 again: EPUB, OpenDocument Text and Outlook messages are still read, because that release reads them with its own readers. filelock stays at the fixed 4.3.2
+
 - 2026-12-02 **1.0.15**
     - Version 1.0.14 was not published, because the dependency audit of its run found the advisory GHSA-25mm-r35j-6hgm, published on 2026-12-01, in tar 7.5.22 of the frontend build. The build takes tar 8.0.0 or later, the version that fixes it; the image of 1.0.15 carries the changes of 1.0.14
 

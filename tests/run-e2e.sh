@@ -149,22 +149,19 @@ E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-after 
 # the reindex of the upgrade in README.md, run in the container as an operator does
 reindex() {
     local id
-    id=$(container "${2:-upgraded}") || return 1
-    docker exec "${id}" /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --reindex "$1" 2>&1
+    id=$(container "${1:-upgraded}") || return 1
+    docker exec "${id}" /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --reindex "${@:2}" 2>&1
 }
-# an address without an account and a role user are refused before anything
-# signs in; upgrade-reindexed checks that no account was created
-for refused in "unknown@e2e.test:no account has the e-mail address unknown@e2e.test" \
-               "user@e2e.test:user@e2e.test is no administrator"; do
-    REINDEX=$(reindex "${refused%%:*}")
-    STATUS=$?
-    if [[ ${STATUS} -ne 0 && "${REINDEX}" == *"${refused#*:}"* ]]; then
-        echo "  PASS  reindex_refuses_${refused%%@*}"
-    else
-        echo "  FAIL  reindex_refuses_${refused%%@*}: exit ${STATUS}: ${REINDEX}"
-        FAIL=1
-    fi
-done
+# an e-mail address after --reindex is refused before anything is read;
+# upgrade-reindexed checks that no account was created
+REINDEX=$(reindex upgraded unknown@e2e.test)
+STATUS=$?
+if [[ ${STATUS} -ne 0 && "${REINDEX}" == *"--reindex takes no argument any more"* ]]; then
+    echo "  PASS  reindex_refuses_an_e_mail_address"
+else
+    echo "  FAIL  reindex_refuses_an_e_mail_address: exit ${STATUS}: ${REINDEX}"
+    FAIL=1
+fi
 # the same volume in a container that signs in through OpenID Connect alone,
 # with no trusted header, no password sign-in and no login form: the reindex
 # runs there first, and the check on the header container afterwards finds
@@ -174,10 +171,11 @@ collect_log "${LOG}" upgraded || FAIL=1
 "${COMPOSE[@]}" up -d upgraded-oidc || exit 1
 wait_healthy upgraded-oidc || exit 1
 E2E_CHECK_URL=http://upgraded-oidc:8080 "${COMPOSE[@]}" run --rm check upgrade-oidc-only || FAIL=1
-REINDEX=$(reindex admin@e2e.test upgraded-oidc)
+REINDEX=$(reindex upgraded-oidc)
 STATUS=$?
 echo "${REINDEX}" | sed 's/^/        /'
-if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* ]]; then
+if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* \
+      && "${REINDEX}" == *"runs as the administrator admin@e2e.test"* ]]; then
     echo "  PASS  reindex_without_trusted_header_and_sign_in_modes_embeds_every_file_again"
 else
     echo "  FAIL  reindex_without_trusted_header_and_sign_in_modes_embeds_every_file_again: exit ${STATUS}"
@@ -188,7 +186,7 @@ collect_log "${LOG}" upgraded-oidc || FAIL=1
 "${COMPOSE[@]}" up -d upgraded || exit 1
 wait_healthy upgraded || exit 1
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reindexed || FAIL=1
-REINDEX=$(reindex admin@e2e.test)
+REINDEX=$(reindex)
 STATUS=$?
 echo "${REINDEX}" | sed 's/^/        /'
 if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* ]]; then
@@ -202,7 +200,7 @@ E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check upgrade-reinde
 # answers true and leaves it out of the knowledge search, while every file
 # embeds, so the command has to fail, and without the refusal it exits 0
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-arm || FAIL=1
-REINDEX=$(reindex admin@e2e.test)
+REINDEX=$(reindex)
 STATUS=$?
 echo "${REINDEX}" | sed 's/^/        /'
 if [[ ${STATUS} -ne 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* \
@@ -213,7 +211,7 @@ else
     FAIL=1
 fi
 E2E_CHECK_URL=http://upgraded:8080 "${COMPOSE[@]}" run --rm check refused-after-a-failed-reindex || FAIL=1
-REINDEX=$(reindex admin@e2e.test)
+REINDEX=$(reindex)
 STATUS=$?
 echo "${REINDEX}" | sed 's/^/        /'
 if [[ ${STATUS} -eq 0 && "${REINDEX}" == *"3 of 3 files embedded again, 0 without text, 0 failed"* ]]; then

@@ -70,7 +70,7 @@ MOUNTAIN = "Piz Lunghin"
 MOUNTAIN_QUESTION = "Which is the highest mountain above the test town?"
 RIVER = "Aare"
 RIVER_QUESTION = "Which river flows through the test town?"
-# the address the refused `start.py --reindex` of tests/run-e2e.sh names
+# the address the refused `start.py --reindex unknown@e2e.test` of tests/run-e2e.sh names
 UNKNOWN = "unknown@e2e.test"
 # whisper writes «ask not» or «asked not» for the same sample, depending on the CPU
 SPEECH = re.compile(r"\bask(ed)? not what your country can do for you\b")

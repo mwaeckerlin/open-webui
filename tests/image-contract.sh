@@ -50,9 +50,11 @@ cleanup() {
     return "${status}"
 }
 # the exit of the script, an interrupt included, removes what the invocation started, keeps the
-# status of the work and turns a green run red when that removal fails
+# status of the work and turns a green run red when that removal fails; a second interrupt
+# during the removal cannot cut it short
 finish() {
     local status=$?
+    trap '' INT TERM
     trap - EXIT
     if ! cleanup; then
         echo "the final cleanup failed" >&2
@@ -61,6 +63,8 @@ finish() {
     exit "${status}"
 }
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # a program is absent when docker run ends with status 127, the shell status of a
 # command that was not found; any other failure says nothing about the program
@@ -189,20 +193,18 @@ else
 fi
 
 # the Python modules of the features that load native libraries at import,
-# the vector database with a round trip, and pandoc through pypandoc
+# and the vector database with a round trip
 IMPORTS=$(_python '
 import importlib
-for name in ("chromadb", "soundfile", "pydub", "pypandoc", "unstructured", "re2", "sentencepiece", "tokenizers",
+for name in ("chromadb", "soundfile", "pydub", "re2", "sentencepiece", "tokenizers",
              "tiktoken", "pyarrow", "pandas", "lxml", "psycopg", "oracledb", "brotlicffi", "google_crc32c"):
     importlib.import_module(name)
-import chromadb, pypandoc
+import chromadb
 client = chromadb.PersistentClient(path="/tmp/chroma")
 collection = client.create_collection("contract")
 collection.add(ids=["a", "b"], embeddings=[[1.0, 0.0], [0.0, 1.0]], documents=["first", "second"])
-found = collection.query(query_embeddings=[[0.9, 0.1]], n_results=1)["documents"][0]
-html = pypandoc.convert_text("Title\n=====\n\nThe *keeper*.", "html", format="rst")
-print(found, "<em>keeper</em>" in html)')
-if [[ "${IMPORTS}" == *"['first'] True" ]]; then
+print(collection.query(query_embeddings=[[0.9, 0.1]], n_results=1)["documents"][0])')
+if [[ "${IMPORTS}" == *"['first']" ]]; then
     _pass "native_modules_import"
 else
     _fail "native_modules_import" "$(_end "${IMPORTS}" 500)"
@@ -219,14 +221,27 @@ else
     _fail "start_and_variable_list_without_build_helper" "bin, list, required, WEBUI_AUTH, ENABLE_SIGNUP: ${START}"
 fi
 
-# unstructured reads a document of a format pandoc converts without network,
-# with the spaCy model of the image
+# the readers of Open WebUI read an EPUB and an OpenDocument Text without network
 DOCUMENT=$(_python '
-import io
-from unstructured.partition.rst import partition_rst
-document = io.BytesIO(b"Lighthouse\n==========\n\nThe keeper is Elsa Brunner.\n")
-print(" ".join(str(element) for element in partition_rst(file=document)))')
-if [[ "${DOCUMENT}" == *"The keeper is Elsa Brunner."* ]]; then
+import os, tempfile, zipfile
+from open_webui.retrieval.loaders.local import EpubLoader, OdtLoader
+text = "The keeper is Elsa Brunner."
+folder = tempfile.mkdtemp()
+epub = os.path.join(folder, "document.epub")
+with zipfile.ZipFile(epub, "w") as archive:
+    archive.writestr("META-INF/container.xml", "<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles>"
+                     "<rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")
+    archive.writestr("OEBPS/content.opf", "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><manifest>"
+                     "<item id=\"chapter\" href=\"chapter.xhtml\" media-type=\"application/xhtml+xml\"/></manifest>"
+                     "<spine><itemref idref=\"chapter\"/></spine></package>")
+    archive.writestr("OEBPS/chapter.xhtml", f"<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Lighthouse</h1><p>{text}</p></body></html>")
+odt = os.path.join(folder, "document.odt")
+with zipfile.ZipFile(odt, "w") as archive:
+    archive.writestr("content.xml", "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\""
+                     " xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\"><office:body><office:text>"
+                     f"<text:h>Lighthouse</text:h><text:p>{text}</text:p></office:text></office:body></office:document-content>")
+print([text in document.page_content for loader in (EpubLoader(epub), OdtLoader(odt)) for document in loader.load()])')
+if [[ "${DOCUMENT}" == *"[True, True]" ]]; then
     _pass "documents_of_pandoc_formats_read_offline"
 else
     _fail "documents_of_pandoc_formats_read_offline" "$(_end "${DOCUMENT}" 300)"

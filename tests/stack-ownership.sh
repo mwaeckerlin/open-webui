@@ -143,6 +143,7 @@ if [[ "$1" == compose && " $* " == *" logs "* ]]; then
 fi
 # the containers a contract started, found by the label of its invocation
 if [[ "$1" == ps && " $* " == *" --quiet "* ]]; then
+    [[ -n "${FAKE_LABEL_SLEEP:-}" ]] && sleep "${FAKE_LABEL_SLEEP}"
     [[ "${FAKE_LABEL_LIST:-ok}" == fail ]] && exit 1
     [[ -n "${FAKE_LABEL_IDS:-}" ]] && printf '%s\n' ${FAKE_LABEL_IDS}
     exit 0
@@ -214,9 +215,9 @@ case "$1" in
                 *ffmpeg*) echo "0 0 0" ;;
                 */tmp/serverless*) echo "3 3 ['first']" ;;
                 */tmp/threaded*) echo "['first']" ;;
-                */tmp/chroma*) echo "['first'] True" ;;
+                */tmp/chroma*) echo "['first']" ;;
                 *variables.txt*) echo "['start.py'] True True true false" ;;
-                *partition_rst*) echo "Lighthouse The keeper is Elsa Brunner." ;;
+                *EpubLoader*) echo "[True, True]" ;;
                 *ctypes.CDLL*) echo "True []" ;;
             esac
             exit "${FAKE_PYTHON_STATUS:-0}"
@@ -909,7 +910,7 @@ if [[ "${OUTPUT}" == *"FAIL  starts_and_answers_health: the container could not 
 FAKE_RUN_D=none _contract image-contract.sh img:1
 if [[ "${OUTPUT}" == *"FAIL  starts_and_answers_health: the container could not be started"* ]] && ! grep -q -E '^(exec|logs|rm|stop) ' "${FAKE_DOCKER_LOG}"; then _pass "output_without_an_id_fails_the_case_and_names_no_container"; else _fail "output_without_an_id_fails_the_case_and_names_no_container" "${OUTPUT: -300}; $(cat "${FAKE_DOCKER_LOG}")"; fi
 FAKE_RUN_D=ok _contract image-contract.sh img:1
-if grep -q -E "^run -d --label claude.machine-run= --label open-webui.e2e-owner=${OWNER} --label open-webui.e2e-run=[^ ]+ --pull=never --network none img:1" "${FAKE_DOCKER_LOG}" && grep -q "^exec ${ZEROS} " "${FAKE_DOCKER_LOG}" && grep -q "^rm -fv ${ZEROS}" "${FAKE_DOCKER_LOG}" && ! grep -q -E '^run .*--name' "${FAKE_DOCKER_LOG}"; then _pass "started_container_carries_the_labels_and_is_named_and_removed_by_its_id_with_its_volume"; else _fail "started_container_carries_the_labels_and_is_named_and_removed_by_its_id_with_its_volume" "$(cat "${FAKE_DOCKER_LOG}")"; fi
+if grep -q -E "^run -d --label claude.machine-run=${PACTA_LOCK_HOLDER_MACHINE:-} --label open-webui.e2e-owner=${OWNER} --label open-webui.e2e-run=[^ ]+ --pull=never --network none img:1" "${FAKE_DOCKER_LOG}" && grep -q "^exec ${ZEROS} " "${FAKE_DOCKER_LOG}" && grep -q "^rm -fv ${ZEROS}" "${FAKE_DOCKER_LOG}" && ! grep -q -E '^run .*--name' "${FAKE_DOCKER_LOG}"; then _pass "started_container_carries_the_labels_and_is_named_and_removed_by_its_id_with_its_volume"; else _fail "started_container_carries_the_labels_and_is_named_and_removed_by_its_id_with_its_volume" "$(cat "${FAKE_DOCKER_LOG}")"; fi
 if grep -E '^run ' "${FAKE_DOCKER_LOG}" | grep -q -v -E -- "--label open-webui.e2e-owner=${OWNER} --label open-webui.e2e-run=[^ ]+"; then _fail "every_container_of_the_contract_carries_the_owner_and_the_run_label" "$(grep -E '^run ' "${FAKE_DOCKER_LOG}" | grep -v -E -- "--label open-webui.e2e-run=")"; else _pass "every_container_of_the_contract_carries_the_owner_and_the_run_label"; fi
 if grep -q -E '^rm -f ' "${FAKE_DOCKER_LOG}"; then _fail "containers_are_removed_with_their_anonymous_volumes" "$(grep -E '^rm -f ' "${FAKE_DOCKER_LOG}")"; else _pass "containers_are_removed_with_their_anonymous_volumes"; fi
 FAKE_RUN_D=ok FAKE_CONTAINER_RM=fail _contract image-contract.sh img:1
@@ -919,6 +920,21 @@ if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"FAIL  health_container_removed: contai
 FAKE_REAL=yes FAKE_RUN_D=ok FAKE_EXEC_SLEEP=5 FAKE_LABEL_IDS="${ZEROS}" timeout --preserve-status --signal=TERM 2 bash "${ROOT}/tests/image-contract.sh" img:1 > "${WORK}/interrupted.out" 2>&1
 STATUS=$?
 if [[ ${STATUS} -eq 143 ]] && grep -q "^rm -fv ${ZEROS}" "${FAKE_DOCKER_LOG}"; then _pass "interrupt_during_the_health_start_removes_the_container_by_its_id"; else _fail "interrupt_during_the_health_start_removes_the_container_by_its_id" "exit ${STATUS}: $(cat "${FAKE_DOCKER_LOG}")"; fi
+# _second_terminate <contract>: a terminate during the health start and a second one while the
+# cleanup lists the containers of the contract
+_second_terminate() {
+    : > "${FAKE_DOCKER_LOG}"
+    FAKE_REAL=yes FAKE_RUN_D=ok FAKE_EXEC_SLEEP=2 FAKE_LABEL_IDS="${ZEROS}" FAKE_LABEL_SLEEP=2 bash "$1" img:1 > "${WORK}/interrupted.out" 2>&1 &
+    local contract=$!
+    for _ in $(seq 1 100); do grep -q "^exec ${ZEROS} " "${FAKE_DOCKER_LOG}" && break; sleep 0.1; done
+    kill "${contract}"
+    for _ in $(seq 1 100); do grep -q "^ps -a --quiet --no-trunc --filter label=open-webui.e2e-run=" "${FAKE_DOCKER_LOG}" && break; sleep 0.1; done
+    kill "${contract}"
+    wait "${contract}"
+    STATUS=$?
+}
+_second_terminate "${ROOT}/tests/image-contract.sh"
+if [[ ${STATUS} -eq 143 ]] && grep -q "^rm -fv ${ZEROS}" "${FAKE_DOCKER_LOG}"; then _pass "a_second_terminate_during_the_cleanup_of_the_contract_cannot_cut_it_short"; else _fail "a_second_terminate_during_the_cleanup_of_the_contract_cannot_cut_it_short" "exit ${STATUS}: $(cat "${FAKE_DOCKER_LOG}")"; fi
 # an interrupt during a probe, before any id is known, removes what carries the label of the invocation
 ONE=1111111111111111111111111111111111111111111111111111111111111111
 : > "${FAKE_DOCKER_LOG}"
@@ -958,6 +974,19 @@ if [[ "${LEAKY}" == *"${NOTRAP}"* ]]; then
     if ! grep -q "^rm -fv ${ZEROS}" "${FAKE_DOCKER_LOG}"; then _pass "mutant_without_the_exit_cleanup_leaves_the_container_behind"; else _fail "mutant_without_the_exit_cleanup_leaves_the_container_behind" "$(cat "${FAKE_DOCKER_LOG}")"; fi
 else
     _fail "mutant_of_the_exit_cleanup_was_built" "the trap of tests/image-contract.sh has another form"
+fi
+# the second terminate on a copy that does not ignore signals during the cleanup leaves the container behind
+mkdir -p "${WORK}/unguarded/tests"
+cp "${ROOT}/tests/stack.sh" "${WORK}/unguarded/tests/stack.sh"
+UNGUARDED=$(<"${ROOT}/tests/image-contract.sh")
+IGNORE="    trap '' INT TERM"
+UNGUARDED="${UNGUARDED/"${IGNORE}"/"    :"}"
+if [[ "${UNGUARDED}" != *"${IGNORE}"* ]]; then
+    printf '%s\n' "${UNGUARDED}" > "${WORK}/unguarded/tests/image-contract.sh"
+    _second_terminate "${WORK}/unguarded/tests/image-contract.sh"
+    if ! grep -q "^rm -fv ${ZEROS}" "${FAKE_DOCKER_LOG}"; then _pass "mutant_that_does_not_ignore_signals_during_the_contract_cleanup_leaves_the_container_behind"; else _fail "mutant_that_does_not_ignore_signals_during_the_contract_cleanup_leaves_the_container_behind" "$(cat "${FAKE_DOCKER_LOG}")"; fi
+else
+    _fail "mutant_of_the_ignored_signals_was_built" "the cleanup of tests/image-contract.sh has another form"
 fi
 
 echo ""

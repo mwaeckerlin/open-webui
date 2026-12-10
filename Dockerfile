@@ -7,9 +7,8 @@ ARG TIKTOKEN_ENCODING_NAME="cl100k_base"
 ARG RAG_TOKENIZER_MODEL="sentence-transformers/all-MiniLM-L6-v2"
 # Left out of upstream's lock file, with every package the lock lists only for
 # them: the local models (PyTorch is not in the lock), the OCR of images in
-# PDF documents, the Playwright web loader, and numba, which only the PDF
-# layout analysis of unstructured imports; Open WebUI calls neither.
-ARG LEFT_OUT_PACKAGES="sentence-transformers faster-whisper onnxruntime accelerate colbert-ai av rapidocr opencv-python-headless playwright numba"
+# PDF documents and the Playwright web loader.
+ARG LEFT_OUT_PACKAGES="sentence-transformers faster-whisper onnxruntime accelerate colbert-ai av rapidocr opencv-python-headless playwright"
 
 #### source: the latest upstream release ####
 FROM mwaeckerlin/very-base AS source
@@ -87,9 +86,8 @@ ARG TIKTOKEN_ENCODING_NAME
 ARG RAG_TOKENIZER_MODEL
 ARG LEFT_OUT_PACKAGES
 USER root
-# ffmpeg converts speech input, pandoc reads rst, epub and odt documents;
-# rustup, protoc, re2, abseil and pybind11 build the packages that publish no
-# wheel for musl
+# ffmpeg converts speech input; pandoc writes the fixtures of the end-to-end test
+# rustup, protoc, re2, abseil and pybind11 build the packages without a musl wheel
 RUN $PKG_INSTALL ca-certificates ffmpeg pandoc-cli libsndfile-dev tzdata uv rustup protoc protobuf-dev cmake re2-dev abseil-cpp-dev py3-pybind11-dev
 ENV UV_PYTHON_INSTALL_DIR="/opt/open-webui/python" \
     UV_CACHE_DIR="/root/.cache/uv" \
@@ -153,16 +151,6 @@ RUN status=0; uv pip check > /tmp/pip-check.txt 2>&1 || status=$?; \
 RUN chroma="$(echo /opt/open-webui/venv/lib/python*/site-packages/chromadb)" \
     && test -d "${chroma}/server" && test -f "${chroma}/app.py" && test -d "${chroma}/auth/simple_rbac_authz" \
     && rm -rf "${chroma}/server" "${chroma}/app.py" "${chroma}/auth/simple_rbac_authz"
-# unstructured reads rst, epub, odt and other formats with the spaCy model it
-# names itself, and downloads it at the first document unless it is installed;
-# the image installs that wheel with the hash unstructured checks
-RUN /opt/open-webui/venv/bin/python -c "\
-from unstructured.nlp import tokenize; \
-print(f'{tokenize._SPACY_MODEL_NAME} @ {tokenize._SPACY_MODEL_URL} --hash=sha256:{tokenize._SPACY_MODEL_SHA256}')" \
-      > /tmp/manifests/spacy-model.txt \
-    && cat /tmp/manifests/spacy-model.txt
-RUN --mount=type=cache,target=/root/.cache/uv,uid=0,gid=0 \
-    uv pip install --no-deps --require-hashes -r /tmp/manifests/spacy-model.txt
 # The tokenizers are part of the image: the container downloads nothing when
 # it starts. The public tokenizer needs no token; without one the Hub warns
 # about rate limits, which the build does not want as output.

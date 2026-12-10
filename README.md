@@ -174,7 +174,7 @@ npm start
 | `TIKA_SERVER_URL` | `http://tika:9998` | Address of Tika, set in the compose file |
 | `TIKA_SERVER_VERSION` | `4` | Version of the Tika API, set in the compose file; `apache/tika:latest-full` is Tika 4.2.0, measured on 2026-11-29 |
 
-With `CONTENT_EXTRACTION_ENGINE=tika`, Tika also reads Office documents, EPUB and ODT, in place of pandoc and the readers in the container. An administrator switches the engine in Admin Panel, Settings, Documents as well. `PDF_EXTRACT_IMAGES=true` without `CONTENT_EXTRACTION_ENGINE=tika` stops the start with a message that names both variables, because the image holds no local text recognition.
+With `CONTENT_EXTRACTION_ENGINE=tika`, Tika also reads Office documents, EPUB and ODT, in place of the readers in the container. An administrator switches the engine in Admin Panel, Settings, Documents as well. `PDF_EXTRACT_IMAGES=true` without `CONTENT_EXTRACTION_ENGINE=tika` stops the start with a message that names both variables, because the image holds no local text recognition.
 
 `apache/tika:latest-full` is the one foreign image the compose file runs in production: no image of the family carries Tika, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -230,11 +230,12 @@ The audit does not cover the Alpine packages the image carries, ffmpeg, pandoc a
 | @sveltejs/kit (frontend build) | GHSA-mw6w-2fmv-pvw3, GHSA-rqp5-r3wg-vg35 | 2.70.4, fixed | upstream asks for 2.70.4 |
 | @sveltejs/kit (frontend build) | GHSA-pfhg-q3qv-9q6r, GHSA-27mw-82g8-phjj, GHSA-3r8g-jcqq-3p5j, GHSA-6cf5-gc4q-fm3x | 2.70.4, not fixed: fixed in SvelteKit 3, which needs vite 8 and TypeScript 6; not reachable, the image carries only the client runtime of SvelteKit in the static build, and upstream's source uses no form actions, remote functions or prerendering | upstream moves to SvelteKit 3.1.1 |
 | vite (frontend build) | GHSA-4w7w-66w2-5vf9, GHSA-9jrq-w75r-8gcw, GHSA-rq7h-c2jc-7f22, GHSA-fx2h-pf6j-xcff, GHSA-v6wh-96g9-6wx3, GHSA-698v-4r3x-3vcv, GHSA-r825-w8mm-5pxw, GHSA-587h-7wmj-h5pm | 5.4.21, not fixed: fixed in vite 6.4.4, which stops upstream's build; not reachable, the development server of vite never runs, and the image carries no vite and no launch-editor | upstream asks for vite 6.4.4 |
-| cookie, cross-spawn, esbuild, i18next, katex, sharp, tar, ws (frontend) | GHSA-pxg6-pf52-xh8x, GHSA-ghv9-86vm-4v8m, GHSA-37g9-w4hg-h9qr, GHSA-25mm-r35j-6hgm, GHSA-67mh-4wv8-2f99, GHSA-6jcc-5g8w-32mx, GHSA-238p-pmpm-9mq7, GHSA-f88m-g3jw-g9cj, GHSA-rgj7-g3m4-5g8c, GHSA-wq5f-xc86-pv6w | fixed versions | upstream or its dependencies ask for them |
+| cookie, cross-spawn, dompurify, esbuild, i18next, katex, sharp, tar, ws (frontend) | GHSA-pxg6-pf52-xh8x, GHSA-ghv9-86vm-4v8m, GHSA-qm7q-q8h9-jg8q, GHSA-hrxw-jjj6-2g2j, GHSA-37g9-w4hg-h9qr, GHSA-25mm-r35j-6hgm, GHSA-67mh-4wv8-2f99, GHSA-6jcc-5g8w-32mx, GHSA-238p-pmpm-9mq7, GHSA-f88m-g3jw-g9cj, GHSA-rgj7-g3m4-5g8c, GHSA-wq5f-xc86-pv6w | fixed versions | upstream or its dependencies ask for them |
+| glob under @rollup/plugin-commonjs (frontend) | GHSA-c6wh-w8c3-cv3g | removed: no glob 8 is fixed, and @rollup/plugin-commonjs 28.0.0 or later needs no glob | upstream no longer brings @rollup/plugin-commonjs below 28.0.0 |
 | xlsx (frontend) | GHSA-4r6h-8v6p-xvw6, GHSA-5pgg-2g8v-p4x9 | 0.20.3 from cdn.sheetjs.com, fixed | upstream takes xlsx from there |
 | chromadb | GHSA-f4j7-r4q5-qw2c, GHSA-36p7-vc44-83pf, GHSA-2wm9-hf6c-p5cr, GHSA-xph7-9rjv-w5fr | 1.5.9, no fixed version; not reachable, server modules not in the image: the build removes `chromadb/server`, `chromadb/app.py` and `chromadb/auth/simple_rbac_authz`, and Open WebUI opens the database in its own process | a fixed chromadb exists |
-| filelock | GHSA-567q-5qvw-pf92 and 12 more | 4.3.2 with unstructured 0.27.38, fixed | upstream's lock pins filelock 4.2.1 |
-| anthropic, authlib, black, cryptography, fsspec, joserfc, OpenTelemetry, pyarrow, pyjwt, pypdf, transformers, unstructured | see the markers | fixed versions | upstream's lock pins them |
+| filelock | GHSA-567q-5qvw-pf92 and 12 more | 4.3.2, fixed | upstream's lock pins filelock 4.2.1 |
+| anthropic, authlib, black, cryptography, fsspec, joserfc, OpenTelemetry, pyarrow, pyjwt, pypdf, transformers | see the markers | fixed versions | upstream's lock pins them |
 
 All markers carry the review date 2026-12-29.
 
@@ -258,13 +259,13 @@ Version 1.0.1 embeds the documents through LiteLLM instead of the local model al
    | variable `PDF_EXTRACT_IMAGES=true` | needs `CONTENT_EXTRACTION_ENGINE=tika`, see [OCR](#ocr) |
 
 4. Start version 1.0.1 on the volume.
-5. Embed everything anew through LiteLLM in the running container. Replace the two quoted placeholders with its name and an existing administrator's e-mail address:
+5. Embed everything anew through LiteLLM in the running container. Replace the quoted placeholder with its name:
 
    ```bash
-   docker exec '<container>' /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --reindex '<administrator-email>'
+   docker exec '<container>' /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --reindex
    ```
 
-   The command requires an existing active administrator account. It reads that account and every user's files directly from the Open WebUI database, including files hidden from the administrator by `BYPASS_ADMIN_ACCESS_CONTROL=false`. It creates no account and requires no sign-in through a browser, trusted header or password form. A session token signed inside the container authorises its requests for 6h; the token stays in the process and appears in no output.
+   The command takes no e-mail address; with one it stops and says to remove it. It runs as the oldest active administrator account of the Open WebUI database and names that account's e-mail address in its output. It reads that account and every user's files directly from the database, including files hidden from the administrator by `BYPASS_ADMIN_ACCESS_CONTROL=false`. It creates no account and requires no sign-in through a browser, trusted header or password form. A session token signed inside the container authorises its requests for 6h; the token stays in the process and appears in no output. A database without any account, file, memory or knowledge base has nothing to embed, and the command exits with status 0. Without an active administrator it exits with status 1 and names the cause: files, memories or knowledge bases without any account need one sign-in, which makes the first account an administrator; accounts without an administrator need the role `admin` for one account in the table `user` of the database; administrators that are all deactivated need `active` set to true for one of them in the table `auth`.
 
    The command runs the three actions under Admin Panel, Settings, Documents, «Reindex Knowledge and Memory Vectors», then embeds every file again from its stored text. This includes chat attachments that «Reindex» alone leaves with their old vectors. It checks the knowledge reindex response and the knowledge-search counts, because upstream can return true after a partial failure. After updating the files, it searches each knowledge base containing successfully embedded text for the vectors of those files. Missing collections, missing file vectors and failed searches produce a diagnostic. Each search returns at most 100000 chunks; at that limit the check establishes that the collection has vectors and makes no claim that every file is present.
 
@@ -274,7 +275,7 @@ Coming from upstream's image, whose data lies in `/app/backend/data` and whose s
 
 ### Offline operation
 
-Chat, embeddings and speech input use LiteLLM; OCR additionally requires the optional Tika service. The tokenizer of `sentence-transformers/all-MiniLM-L6-v2` for the text splitter «Token (Transformers)» and the tokenizer `cl100k_base` are part of the image, as are Pyodide and its packages for the code interpreter in the browser, ffmpeg for speech input and pandoc for rst, epub and odt documents.
+Chat, embeddings and speech input use LiteLLM; OCR additionally requires the optional Tika service. The tokenizer of `sentence-transformers/all-MiniLM-L6-v2` for the text splitter «Token (Transformers)» and the tokenizer `cl100k_base` are part of the image, as are Pyodide and its packages for the code interpreter in the browser, ffmpeg for speech input and pandoc, which writes the EPUB, ODT and DOCX fixtures of the end-to-end test.
 
 The end-to-end test starts the image on a network without internet access, with LiteLLM and its model servers on the same network, signs in, chats, attaches documents and records speech in the page and through the API; it asserts that the page requests nothing from another host and that the log of the container names no failed request to the outside. The one connection attempt at start goes to the Ollama ports 11434 and 12434 on `localhost`, which Open WebUI probes even with `ENABLE_OLLAMA_API=false`, with a timeout of one second.
 
@@ -299,7 +300,7 @@ The runner executes the documentation, Compose, ownership, unprivileged-helper, 
 
 The [E2E stack](tests/e2e) runs without internet access behind LiteLLM, with llama.cpp for embeddings, whisper.cpp for speech and a stand-in for the chat model. It checks sign-in with and without the trusted header, closed sign-up, hidden models for a role user, chat, documents and speech with the key from a file secret, the data volume and container hardening. A new container checks a changed key and service address. Upgrade cases start with data from the previous release and run `start.py --reindex` with an embedding model of different dimensions. They cover trusted-header authentication and OpenID Connect alone. The OpenID Connect-only container disables password sign-in and the login form and has no trusted header.
 
-Chromium checks chat, an answer citing its document, the document formats read by pandoc and speech input. It also checks the messages for a missing embedding model, failed speech transcription and unavailable LiteLLM. The model servers build for amd64 and arm64. The reusable workflow of [mwaeckerlin/scratch](https://github.com/mwaeckerlin/scratch#publishing-on-docker-hub) publishes the image for `linux/amd64` and `linux/arm64`.
+Chromium checks chat, an answer citing its document, the EPUB, OpenDocument Text, reStructuredText and Word documents and speech input. It also checks the messages for a missing embedding model, failed speech transcription and unavailable LiteLLM. The model servers build for amd64 and arm64. The reusable workflow of [mwaeckerlin/scratch](https://github.com/mwaeckerlin/scratch#publishing-on-docker-hub) publishes the image for `linux/amd64` and `linux/arm64`.
 
 The build arguments:
 
@@ -308,9 +309,9 @@ The build arguments:
 | `FRONTEND_BUILD_HEAP_MB` | `6144` | Heap limit of the frontend build, which upstream sets to 12GB |
 | `RAG_TOKENIZER_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Tokenizer of the text splitter «Token (Transformers)», baked into the image; another model needs its files at one revision in `security-downloads.txt` |
 | `TIKTOKEN_ENCODING_NAME` | `cl100k_base` | Tokenizer of the text splitter «Token (Tiktoken)» |
-| `LEFT_OUT_PACKAGES` | `sentence-transformers faster-whisper onnxruntime accelerate colbert-ai av rapidocr opencv-python-headless playwright numba` | Packages of upstream's lock file the image leaves out, together with every package the lock lists only for them |
+| `LEFT_OUT_PACKAGES` | `sentence-transformers faster-whisper onnxruntime accelerate colbert-ai av rapidocr opencv-python-headless playwright` | Packages of upstream's lock file the image leaves out, together with every package the lock lists only for them |
 
-The backend installs upstream's `backend/requirements.lock` with its hashes, without the left-out packages, into the CPython of the version upstream's own image runs, 3.12 at v0.13.5, as uv provides it for musl; Alpine's Python is 3.14, and upstream's `pyproject.toml` asks for 3.11 or 3.12. The packages that publish no wheel for musl build from their source in the build stage: chromadb with Rust and protoc, google-re2 with re2 and abseil, sentencepiece with cmake, oracledb, brotlicffi, google-crc32c and langdetect.
+The backend installs upstream's `backend/requirements.lock` with its hashes, without the left-out packages, into the CPython of the version upstream's own image runs, 3.12 at v0.13.5, as uv provides it for musl; Alpine's Python is 3.14, and upstream's `pyproject.toml` asks for 3.11 or 3.12. The packages that publish no wheel for musl build from their source in the build stage: chromadb with Rust and protoc, google-re2 with re2 and abseil, sentencepiece with cmake, oracledb, brotlicffi and google-crc32c.
 
 The frontend builds on [mwaeckerlin/nodejs-build] with Node.js 26, although upstream's `package.json` allows Node.js up to 22: `--force` passes the engine check as upstream's own image does with `npm ci --force`, and the build of v0.13.5 succeeded in 2 minutes 13 seconds with the heap limit of 6GB. The install is `npm install --force`, because the raised packages of `security-overrides.json` change upstream's lock.
 
