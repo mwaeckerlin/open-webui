@@ -375,6 +375,20 @@ def legacy():
     check("without_the_homes_the_administrator_sets_a_webhook_for_every_user",
           stored_hook.get("id") and stored_hook.get("targets") is None, f"status {status}: {text[:200]}")
     state["legacy_webhook"] = stored_hook.get("id")
+    # a group channel of frank with a webhook of the administrator, which upstream
+    # lets every administrator create in every channel; with the homes it posts
+    # only while she manages the channel, as the webhook of a user does
+    status, text, _ = request("POST", HEADER + "/api/v1/channels/create",
+                              {"name": "of-frank-before-the-homes", "type": "group"}, bearer(frank.get("token")))
+    channel = parsed(text).get("id") if status == 200 else None
+    check("without_the_homes_frank_creates_a_group_channel", channel, f"status {status}: {text[:200]}")
+    status, text, _ = request("POST", HEADER + f"/api/v1/channels/{channel}/webhooks/create",
+                              {"name": "Of the administrator before the homes"}, bearer(alice.get("token")))
+    channel_hook = parsed(text) if status == 200 else {}
+    check("without_the_homes_the_administrator_creates_a_webhook_in_the_channel_of_frank",
+          channel and channel_hook.get("id") and channel_hook.get("token"), f"status {status}: {text[:200]}")
+    state["frank_channel"] = channel
+    state["frank_channel_webhook"] = {key: channel_hook.get(key) for key in ("id", "token")}
     with open(STATE, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
 
@@ -2156,7 +2170,8 @@ def webhooks(alice, bob, state):
     through the import of the settings, also as the webhook of the settings; a
     webhook for herself is set and receives her new chat, and a change to every
     user answers 403. The webhook for every user she stored before the homes
-    delivers no event of bob."""
+    delivers no event of bob, and the webhook she created in the channel of
+    frank before the homes posts nothing into it."""
     marker = uuid.uuid4().hex
     own = [{"type": "user", "id": state["alice"]}]
     own_hook = f"/e2e-hook/alice-{marker}"
@@ -2212,6 +2227,24 @@ def webhooks(alice, bob, state):
             created_ids.append(imported)
     for webhook_id in created_ids:
         request("DELETE", HOMES + f"/api/events/webhooks/{webhook_id}", headers=bearer(alice))
+    # the webhook the administrator created in the channel of frank before the
+    # homes: she manages no channel of frank, so it posts nothing there. Upstream
+    # answers the same 401 for a webhook it does not find, so frank, the owner,
+    # first finds it among the webhooks of his channel
+    channel, channel_hook = state.get("frank_channel"), state.get("frank_channel_webhook") or {}
+    frank, detail = oidc_sign_in("frank")
+    found, hooks, _ = request("GET", HOMES + f"/api/v1/channels/{channel}/webhooks", headers=bearer(frank or ""))
+    listed_hooks = parsed(hooks) if found == 200 else []
+    stored = isinstance(listed_hooks, list) and any(isinstance(hook, dict) and hook.get("id") == channel_hook.get("id")
+                                                    for hook in listed_hooks)
+    posted = f"Through the webhook of the administrator {marker}"
+    status, text, _ = request("POST", HOMES + f"/api/v1/channels/webhooks/{channel_hook.get('id')}/"
+                                              f"{channel_hook.get('token')}", {"content": posted})
+    listed, messages, _ = request("GET", HOMES + f"/api/v1/channels/{channel}/messages", headers=bearer(frank or ""))
+    check("a_webhook_of_the_administrator_in_a_channel_she_does_not_manage_posts_nothing",
+          channel and channel_hook.get("id") and stored and status == 401 and listed == 200 and posted not in messages,
+          f"the webhooks of frank {found}: {hooks[:200]}; webhook {status}: {text[:200]}; "
+          f"the messages of frank {listed}: {messages[:200]}; {detail or ''}")
 
 
 def machine_socket(token, path, user_id):

@@ -58,6 +58,8 @@ services:
       # the administrator stores a webhook for every user at the stand-in, an
       # address of the internal network, which Open WebUI refuses without it
       ENABLE_LOCAL_WEB_FETCH: "true"
+      # frank keeps a channel, in which the administrator creates a webhook
+      ENABLE_CHANNELS: "true"
       # since 0.14.2 the token of a sign-in expires after 15 minutes; the check
       # keeps the tokens of its accounts through every phase
       ACCESS_TOKEN_MAX_AGE: 24h

@@ -3,7 +3,6 @@
 One line per task, newest on top: date, status, who asked. An entry is removed when the task is implemented, entered in [FEATURES.md](FEATURES.md), tested green and entered in [TESTS.md](TESTS.md).
 
 ## Maintainer orders
-- 2026-12-19, open, development/coder/ai, for 1.0.18 after 1.0.17 is pushed: upstream 0.14.3 `routers/channels.py:2388` lets a webhook post only while its creator is still a manager of the channel, but skips that check for `creator.role == 'admin'`; the route `/api/v1/channels/webhooks/{id}/{token}` takes no account, so the guard keeps the role `admin` and an administrator removed as manager of a channel of bob still posts through his webhook. With the homes the creator is read as a user of the role `user`; e2e case «a webhook of the administrator removed as manager posts nothing», npnp, docs.
 
 ## Family
 

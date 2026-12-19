@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/open-webui",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "description": "Docker image of Open WebUI from the latest upstream release: LiteLLM as the only model backend for chat, embeddings and speech to text, sign-in through Authentik by its trusted header or by OpenID Connect, the files of each user in his home, on musl without PyTorch, no telemetry, no shell",
   "scripts": {
     "build": "docker compose build",

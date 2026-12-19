@@ -1613,6 +1613,16 @@ class Backend(Store):
         modules["open_webui.events"].event_webhook_matches = event_webhook_matches
         modules["open_webui.events"].event_user_ids = event_user_ids
 
+        # upstream's lookup of the creator of a webhook in routers/channels.py, and its route
+        async def get_verified_user_by_id(user_id):
+            return {"u-alice": types.SimpleNamespace(id="u-alice", role="admin"),
+                    "u-bob": types.SimpleNamespace(id="u-bob", role="user")}.get(user_id)
+
+        async def post_webhook_message(request, webhook_id, token, form_data, db=None):
+            return webhook_id
+        modules["open_webui.routers.channels"].get_verified_user_by_id = get_verified_user_by_id
+        modules["open_webui.routers.channels"].post_webhook_message = post_webhook_message
+
         async def get_team_ids_by_member_id(user_id, db=None):
             return {"team-alice"} if user_id == "u-alice" else set()
         modules["open_webui.models.teams"].Teams = types.SimpleNamespace(
@@ -2012,6 +2022,47 @@ class Backend(Store):
         with mock.patch.dict(os.environ, {homes.ALLOW_ADMIN_ACCESS: "true"}):
             homes.guard(self.app(modules), object(), modules)
         self.assertIs(modules["open_webui.events"].event_webhook_matches, upstream)
+
+    def test_the_route_of_a_webhook_reads_an_administrator_as_its_creator_with_the_role_user(self):
+        modules = self.modules(self.provider)
+        channels = modules["open_webui.routers.channels"]
+        upstream = channels.get_verified_user_by_id
+        # routers/channels.py imports the lookup by name from utils/auth.py, whose
+        # other callers keep upstream's function
+        modules["open_webui.utils.auth"].get_verified_user_by_id = upstream
+        homes.guard(self.app(modules), object(), modules)
+        self.assertIs(channels.get_verified_user_by_id.__wrapped__, upstream)
+        self.assertIs(modules["open_webui.utils.auth"].get_verified_user_by_id, upstream)
+
+        async def creator(user_id):
+            account = await channels.get_verified_user_by_id(user_id)
+            return account, homes.ADMINISTRATOR.get()
+        # upstream's check of the manager then applies to him, and he keeps his permissions
+        alice, administrator = asyncio.run(creator("u-alice"))
+        self.assertEqual((alice.id, alice.role, administrator), ("u-alice", "user", "u-alice"))
+        bob, administrator = asyncio.run(creator("u-bob"))
+        self.assertEqual((bob.id, bob.role, administrator), ("u-bob", "user", None))
+        self.assertEqual(asyncio.run(creator("u-nobody")), (None, None))
+
+    def test_with_the_access_of_administrators_allowed_the_webhook_of_an_administrator_keeps_upstreams_check(self):
+        modules = self.modules(self.provider)
+        upstream = modules["open_webui.routers.channels"].get_verified_user_by_id
+        with mock.patch.dict(os.environ, {homes.ALLOW_ADMIN_ACCESS: "true"}):
+            homes.guard(self.app(modules), object(), modules)
+        self.assertIs(modules["open_webui.routers.channels"].get_verified_user_by_id, upstream)
+
+    def test_without_the_lookup_of_the_creator_of_a_webhook_the_start_stops(self):
+        for name, value, text in (
+                ("get_verified_user_by_id", None, "open_webui.routers.channels has no get_verified_user_by_id"),
+                ("post_webhook_message", None, "open_webui.routers.channels has no post_webhook_message"),
+                ("get_verified_user_by_id", lambda user_id: None, "is no coroutine that takes the user_id")):
+            with self.subTest(name=name, replaced=value is not None):
+                modules = self.modules(self.provider)
+                if value is None:
+                    delattr(modules["open_webui.routers.channels"], name)
+                else:
+                    setattr(modules["open_webui.routers.channels"], name, value)
+                self.assertIn(text, self.stopped(modules))
 
     def test_a_filter_of_a_pipelines_server_receives_a_chat_only_with_the_permission_for_code(self):
         payload = {"model": "stand-in", "messages": [{"role": "user", "content": "of bob"}]}

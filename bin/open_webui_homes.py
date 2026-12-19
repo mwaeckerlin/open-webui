@@ -3154,6 +3154,30 @@ def own_events_only(function, user_ids_of, users):
     return matches
 
 
+def webhook_creator_as_user(function):
+    """upstream's get_verified_user_by_id of routers/channels.py. The route of a
+    webhook, which takes no account, reads its creator with it and lets the
+    webhook post while he is a manager of the channel or an administrator: an
+    administrator's webhook posts only while he is a manager, as a user's does.
+    He keeps his permissions through ADMINISTRATOR, so the switch of the channels
+    for users does not stop his webhook. The other callers in that module read
+    the account of the request itself and test only whether it exists."""
+    if not inspect.iscoroutinefunction(function) or "user_id" not in inspect.signature(function).parameters:
+        raise SystemExit(f"start: {function.__module__}.{function.__qualname__} is no coroutine that takes the "
+                         "user_id; the webhook of an administrator would post into a channel he no longer manages")
+
+    @functools.wraps(function)
+    async def creator(*arguments, **keywords):
+        account = await function(*arguments, **keywords)
+        if getattr(account, "role", None) != "admin":
+            return account
+        if ADMINISTRATOR.get() is None:
+            ADMINISTRATOR.set(account.id)
+        return as_user(account)
+    creator.open_webui_homes_demoted = True
+    return creator
+
+
 def no_instance_of_others(function):
     """upstream's has_machine_write_access, which lets whoever may change a machine
     of Admin Panel, Settings, Machines reach the Open Terminal instance another
@@ -3237,7 +3261,8 @@ GUARDED_MODULES = ("open_webui.routers.files", "open_webui.routers.knowledge", "
                    "open_webui.utils.auth", "open_webui.models.users", "open_webui.retrieval.loaders.datalab_marker",
                    "open_webui.utils.artifacts", "open_webui.utils.access_control.artifacts",
                    "open_webui.models.chats", "open_webui.models.feedbacks", "open_webui.models.chat_messages",
-                   "open_webui.events", "open_webui.models.teams", "open_webui.routers.pipelines", LOCAL_HOST,
+                   "open_webui.events", "open_webui.models.teams", "open_webui.routers.pipelines",
+                   "open_webui.routers.channels", LOCAL_HOST,
                    *sorted({module for module, *_ in PROMOTED + PERMISSIONS + MODELS_WITHOUT_RECORD + BACKGROUND}))
 # the functions of upstream's artifacts the guard wraps, and the records they read
 ARTIFACT_NAMES = ("apply_operations", "set_artifact_preview", "get_artifact_page", "Artifacts")
@@ -3304,6 +3329,10 @@ def guard(app, upstream, modules):
             raise SystemExit(f"start: {type(owner).__name__}.{name} is no coroutine; the leaderboard and the "
                              "overview of a model would show the administrator the tags of other users")
     events = required(modules, "open_webui.events", "event_webhook_matches", "event_user_ids")
+    access = os.environ.get(ALLOW_ADMIN_ACCESS, "").lower() == "true"
+    channels = required(modules, "open_webui.routers.channels", "get_verified_user_by_id", "post_webhook_message")
+    creator = None if access or getattr(channels.get_verified_user_by_id, "open_webui_homes_demoted", False) \
+        else webhook_creator_as_user(channels.get_verified_user_by_id)
     code = os.environ.get(ALLOW_ADMIN_CODE, "").lower() == "true"
     pipelines = required(modules, "open_webui.routers.pipelines", *PIPELINE_FILTERS)
     filters = [] if code else [
@@ -3373,8 +3402,9 @@ def guard(app, upstream, modules):
     if not getattr(machines.has_machine_write_access, "open_webui_homes_demoted", False):
         replace_everywhere(modules, [(machines.has_machine_write_access,
                                       no_instance_of_others(machines.has_machine_write_access))])
-    if os.environ.get(ALLOW_ADMIN_ACCESS, "").lower() != "true" \
-            and not getattr(events.event_webhook_matches, "open_webui_homes_demoted", False):
+    if creator is not None:
+        channels.get_verified_user_by_id = creator
+    if not access and not getattr(events.event_webhook_matches, "open_webui_homes_demoted", False):
         replace_everywhere(modules, [(events.event_webhook_matches,
                                       own_events_only(events.event_webhook_matches, events.event_user_ids, users))])
     if not getattr(feedbacks.get_feedbacks_for_leaderboard, "open_webui_homes_demoted", False):
