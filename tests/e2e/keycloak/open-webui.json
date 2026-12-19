@@ -1,0 +1,77 @@
+{
+  "realm": "open-webui",
+  "enabled": true,
+  "sslRequired": "none",
+  "duplicateEmailsAllowed": true,
+  "loginWithEmailAllowed": false,
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@e2e.test",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Home",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@e2e.test",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Home",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@e2e.test",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "Link",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "username": "dave",
+      "enabled": true,
+      "email": "dave@e2e.test",
+      "emailVerified": true,
+      "firstName": "Dave",
+      "lastName": "Missing",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "username": "frank",
+      "enabled": true,
+      "email": "frank@e2e.test",
+      "emailVerified": true,
+      "firstName": "Frank",
+      "lastName": "Header",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "username": "mallory",
+      "enabled": true,
+      "email": "carol@e2e.test",
+      "emailVerified": true,
+      "firstName": "Mallory",
+      "lastName": "Address",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "open-webui",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "${HOMES_SECRET}",
+      "redirectUris": ["${HOMES_REDIRECT_URI}"],
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "attributes": { "pkce.code.challenge.method": "S256" }
+    }
+  ]
+}

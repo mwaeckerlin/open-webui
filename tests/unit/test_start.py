@@ -240,6 +240,91 @@ class Command(unittest.TestCase):
         self.assertEqual(line[8:], ["--forwarded-allow-ips", "10.0.0.0/8", "--workers", "2",
                                     "--ws-per-message-deflate", "false", "--log-level", "debug"])
 
+    def test_with_the_homes_uvicorn_serves_the_application_of_the_homes(self):
+        line = start.command({"OPEN_WEBUI_HOMES": "/home"})
+        self.assertEqual(line[1:6], ["-m", "uvicorn", "open_webui_homes_app:app", "--app-dir", str(START.parent)])
+        self.assertTrue((START.parent / "open_webui_homes_app.py").is_file())
+        self.assertEqual(line[6:], ["--host", "0.0.0.0", "--port", "8080", "--forwarded-allow-ips", "*",
+                                    "--workers", "1", "--ws-per-message-deflate", "true"])
+
+
+class Main(Directory):
+    """The start up to the execution of uvicorn, which is replaced here."""
+
+    def run_main(self, environment):
+        environment = {"WEBUI_SECRET_KEY": "k", **environment}
+        with mock.patch.dict(os.environ, environment, clear=True), mock.patch.object(sys, "argv", ["start.py"]), \
+                mock.patch.object(start, "known_variables", return_value=VARIABLES), \
+                mock.patch.object(start.os, "chdir"), mock.patch.object(start.os, "umask") as umask, \
+                mock.patch.object(start.os, "execve") as execve, \
+                mock.patch.object(start.open_webui_homes, "raise_open_file_limit") as raised, \
+                mock.patch.object(start.open_webui_homes, "remove_leftovers", return_value=self.leftovers) as removed:
+            start.main()
+        program, line, started = execve.call_args.args
+        self.raised, self.removed = raised, removed
+        return line, started, umask
+
+    leftovers = []
+
+    def test_with_the_homes_the_private_folders_of_an_earlier_server_are_removed_and_named(self):
+        self.leftovers = ["open-webui-homes-abc"]
+        with mock.patch("builtins.print") as printed:
+            self.run_main({"OPEN_WEBUI_HOMES": str(self.path), "OAUTH_SUB_CLAIM": "preferred_username",
+                           "ENABLE_PASSWORD_AUTH": "false"})
+        self.removed.assert_called_once_with()
+        printed.assert_any_call("start: removed 1 private folders an earlier server left in the temporary folder: "
+                                "open-webui-homes-abc", flush=True)
+        self.run_main({})
+        self.removed.assert_not_called()
+
+    def test_with_the_homes_administrators_reach_no_content_of_others_and_the_umask_keeps_the_group(self):
+        line, started, umask = self.run_main({"OPEN_WEBUI_HOMES": str(self.path),
+                                              "OAUTH_SUB_CLAIM": "preferred_username",
+                                              "ENABLE_PASSWORD_AUTH": "false"})
+        self.assertIn("open_webui_homes_app:app", line)
+        for name in ("ENABLE_ADMIN_CHAT_ACCESS", "ENABLE_ADMIN_EXPORT", "BYPASS_ADMIN_ACCESS_CONTROL"):
+            self.assertEqual(started[name], "false", name)
+        umask.assert_called_once_with(0o007)
+        self.raised.assert_called_once_with()
+
+    def test_an_operator_setting_wins_over_the_defaults_of_the_homes(self):
+        homes = {"OPEN_WEBUI_HOMES": str(self.path), "ENABLE_ADMIN_CHAT_ACCESS": "true",
+                 "OAUTH_SUB_CLAIM": "preferred_username", "OPEN_WEBUI_UMASK": "0027", "ENABLE_PASSWORD_AUTH": "false"}
+        # true without the switch stops the start and names the switch
+        with self.assertRaises(SystemExit) as stop:
+            self.run_main(homes)
+        self.assertIn("ENABLE_ADMIN_CHAT_ACCESS=true gives administrators content of other users", str(stop.exception))
+        self.assertIn("OPEN_WEBUI_HOMES_ALLOW_ADMIN_ACCESS=true", str(stop.exception))
+        # true with the switch gives the administrator the access
+        line, started, umask = self.run_main({**homes, "OPEN_WEBUI_HOMES_ALLOW_ADMIN_ACCESS": "true"})
+        self.assertEqual(started["ENABLE_ADMIN_CHAT_ACCESS"], "true")
+        umask.assert_called_once_with(0o027)
+
+    def test_with_the_homes_the_password_sign_in_stops_the_start_before_uvicorn(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.run_main({"OPEN_WEBUI_HOMES": str(self.path), "OAUTH_SUB_CLAIM": "preferred_username"})
+        self.assertIn("ENABLE_PASSWORD_AUTH=true lets an administrator sign in as another user", str(stop.exception))
+
+    def test_without_the_homes_upstream_starts_unchanged(self):
+        line, started, umask = self.run_main({})
+        self.assertIn("open_webui.main:app", line)
+        for name in ("ENABLE_ADMIN_CHAT_ACCESS", "ENABLE_ADMIN_EXPORT", "BYPASS_ADMIN_ACCESS_CONTROL",
+                     "OPEN_WEBUI_UMASK"):
+            self.assertNotIn(name, started)
+        umask.assert_not_called()
+        self.raised.assert_not_called()
+
+    def test_the_umask_applies_without_the_homes_too(self):
+        line, started, umask = self.run_main({"OPEN_WEBUI_UMASK": "0002"})
+        self.assertIn("open_webui.main:app", line)
+        umask.assert_called_once_with(0o002)
+
+    def test_homes_that_are_not_mounted_and_no_claim_of_the_name_stop_the_start_before_uvicorn(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.run_main({"OPEN_WEBUI_HOMES": str(self.path / "absent")})
+        self.assertIn("is no directory in the container", str(stop.exception))
+        self.assertIn("set OAUTH_SUB_CLAIM=preferred_username", str(stop.exception))
+
 
 class UnusableSettings(unittest.TestCase):
     def stops(self, environment, *expected):
@@ -286,6 +371,12 @@ class UnusableSettings(unittest.TestCase):
     def test_every_problem_is_named_at_once(self):
         self.stops({"PYTHON_THREAD_STACK_SIZE": "8M", "AUDIO_STT_ENGINE": ""},
                    "PYTHON_THREAD_STACK_SIZE=8M", "AUDIO_STT_ENGINE")
+
+    def test_the_settings_of_the_homes_are_checked_with_the_others(self):
+        self.stops({"OPEN_WEBUI_HOMES": "homes", "STORAGE_PROVIDER": "s3", "AUDIO_STT_ENGINE": "",
+                    "OPEN_WEBUI_UMASK": "8"},
+                   "OPEN_WEBUI_HOMES=homes is no absolute path", "STORAGE_PROVIDER=s3",
+                   "set OAUTH_SUB_CLAIM=preferred_username", "OPEN_WEBUI_UMASK=8", "AUDIO_STT_ENGINE")
 
 
 class Reindex(unittest.TestCase):
@@ -469,10 +560,10 @@ class Reindex(unittest.TestCase):
         self.assertIn("table user of the database to admin and run --reindex again", message)
         self.assertEqual(calls, [])
 
-    def test_administrators_that_are_all_inactive_stop_it_with_the_cause_and_the_remedy(self):
+    def test_administrators_that_are_all_archived_stop_it_with_the_cause_and_the_remedy(self):
         message, calls = self.without_administrator(accounts=3, administrators=2)
         self.assertIn("none of the 2 administrators of Open WebUI is active", message)
-        self.assertIn("column active of one of them in the table auth of the database to true", message)
+        self.assertIn("column archived_at of one of them in the table user of the database to null", message)
         self.assertEqual(calls, [])
 
     def test_stored_documents_without_any_account_stop_it_until_someone_signs_in(self):
@@ -526,6 +617,7 @@ class Reindex(unittest.TestCase):
             "class User:\n"
             "    def __init__(self, id, email, role, created_at, active):\n"
             "        self.id, self.email, self.role, self.created_at = id, email, role, created_at\n"
+            "        self.archived_at = None if active else created_at + 1\n"
             "class Table:\n"
             "    async def get_users(self):\n"
             "        users = [User(*account) for account in ACCOUNTS]\n"
@@ -552,17 +644,19 @@ class Reindex(unittest.TestCase):
             "        return [File('of-the-admin')] if id == 'kb1' else []\n"
             "Knowledges = Table()\n")
         (package / "models" / "auths.py").write_text(
-            "ACTIVE = " + repr({account[0]: account[4] for account in accounts}) + "\n"
+            "IDS = " + repr([account[0] for account in accounts]) + "\n"
             "class Auth:\n"
             "    def __init__(self, id):\n"
-            "        self.session_stamp, self.active = 'stamp-of-' + id, ACTIVE[id]\n"
+            "        self.session_stamp = 'stamp-of-' + id\n"
             "class Table:\n"
             "    async def get_auth_by_id(self, id):\n"
-            "        return Auth(id) if id in ACTIVE else None\n"
+            "        return Auth(id) if id in IDS else None\n"
             "Auths = Table()\n")
         (package / "utils" / "auth.py").write_text(
             "def create_token(data, expires_delta=None):\n"
-            "    return '|'.join([data['id'], data['typ'], data['session_stamp'], str(expires_delta.total_seconds())])\n")
+            "    claims = [data['id'], data['typ'], data['session_stamp'], str(expires_delta.total_seconds())]\n"
+            "    extra = sorted(set(data) - {'id', 'typ', 'session_stamp'})\n"
+            "    return '|'.join(claims + [f'{name}={data[name]}' for name in extra])\n")
         self.addCleanup(lambda: [sys.modules.pop(name, None) for name in list(sys.modules) if name.startswith("open_webui")])
         self.addCleanup(lambda: sys.path.remove(backend.name) if backend.name in sys.path else None)
         return backend.name
@@ -578,6 +672,12 @@ class Reindex(unittest.TestCase):
         self.assertEqual(stored.token, "a1|automation|stamp-of-a1|" + str(start.TOKEN_VALIDITY.total_seconds()))
         self.assertLessEqual(start.TOKEN_VALIDITY, start.datetime.timedelta(hours=24))
 
+    def test_with_the_homes_the_token_carries_the_claim_of_the_reindex(self):
+        with mock.patch.dict(os.environ, {"OPEN_WEBUI_HOMES": "/home"}):
+            stored = start.stored_records(self.backend())
+        self.assertEqual(stored.token, "a1|automation|stamp-of-a1|" + str(start.TOKEN_VALIDITY.total_seconds())
+                         + "|open_webui_homes_reindex=True")
+
     def test_of_several_administrators_the_oldest_one_signs(self):
         stored = start.stored_records(self.backend((
             ("a2", "second@example.com", "admin", 300, True), ("u1", "user@example.com", "user", 10, True),
@@ -585,7 +685,7 @@ class Reindex(unittest.TestCase):
         self.assertEqual((stored.administrator, stored.administrators), ("first@example.com", 3))
         self.assertTrue(stored.token.startswith("a1|automation|stamp-of-a1|"))
 
-    def test_an_inactive_oldest_administrator_is_skipped(self):
+    def test_an_archived_oldest_administrator_is_skipped(self):
         stored = start.stored_records(self.backend((
             ("a1", "first@example.com", "admin", 100, False), ("a2", "second@example.com", "admin", 200, True),
             ("a3", "third@example.com", "admin", 300, True))))

@@ -37,8 +37,11 @@ def test_missing_embedding_model_named_on_the_page(page: Page, embedding_model_m
         open_chat(page)
         attach(page, "harbour.md")
         shown = wait_for_message(page)
-        # Open WebUI names the answer of LiteLLM and the address it asked
-        assert any("400" in text and "/v1/embeddings" in text for text in shown), shown
+        # since 0.14.1 Open WebUI names the status of the answer of LiteLLM
+        # without its address (backend/open_webui/routers/retrieval.py line
+        # 1618); tests/run-e2e.sh › log_names_the_address_of_the_failed_embedding
+        # checks that the log names the address
+        assert "The embedding service returned an error (400)." in shown, shown
         picture(page, "embedding-model-missing")
     except Exception:
         picture(page, "embedding-model-missing-failure")
@@ -95,7 +98,11 @@ def test_document_without_litellm_named_on_the_page(page: Page):
         open_chat(page)
         attach(page, "harbour.md")
         shown = wait_for_message(page)
-        assert any("litellm" in text.lower() for text in shown), shown
+        # since 0.14.1 Open WebUI shows a fixed text without the address
+        # (backend/open_webui/routers/retrieval.py line 1620);
+        # tests/run-e2e.sh › log_names_litellm_while_it_is_down checks that the
+        # log names the address of LiteLLM
+        assert "Could not connect to the embedding service." in shown, shown
         picture(page, "litellm-down-document")
     except Exception:
         picture(page, "litellm-down-document-failure")

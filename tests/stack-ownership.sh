@@ -216,13 +216,18 @@ case "$1" in
                 */tmp/serverless*) echo "3 3 ['first']" ;;
                 */tmp/threaded*) echo "['first']" ;;
                 */tmp/chroma*) echo "['first']" ;;
-                *variables.txt*) echo "['start.py'] True True true false" ;;
+                *variables.txt*) echo "['open_webui_homes.py', 'open_webui_homes_app.py', 'start.py'] True True true false" ;;
                 *EpubLoader*) echo "[True, True]" ;;
                 *ctypes.CDLL*) echo "True []" ;;
             esac
             exit "${FAKE_PYTHON_STATUS:-0}"
         fi ;;
     exec) [[ -n "${FAKE_EXEC_SLEEP:-}" ]] && sleep "${FAKE_EXEC_SLEEP}" ;;
+    # the package.json of the image under test, which tests/image-build.sh reads from its release probe
+    cp)
+        if [[ "$2" == *:/app/package.json ]]; then
+            printf '{\n  "name": "open-webui",\n  "version": "%s"\n}\n' "${FAKE_VERSION:-9.9.9}" > "$3"
+        fi ;;
     volume | network)
         if [[ "$2" == ls ]]; then
             mode="${FAKE_VOLUMES:-absent}"
@@ -274,6 +279,12 @@ esac
 exit 0
 FAKE
 chmod +x "${WORK}/bin/docker"
+# the release redirect of GitHub, which tests/image-build.sh reads, without the network
+cat > "${WORK}/bin/curl" << 'FAKE'
+#!/usr/bin/env bash
+printf 'HTTP/2 302\r\nlocation: https://github.com/open-webui/open-webui/releases/tag/%s\r\n\r\n' "${FAKE_RELEASE:-v9.9.9}"
+FAKE
+chmod +x "${WORK}/bin/curl"
 export PATH="${WORK}/bin:${PATH}"
 export FAKE_DOCKER_LOG="${WORK}/docker.log"
 export FAKE_OWNER="${OWNER}"
@@ -385,15 +396,27 @@ fi
 : > "${FAKE_DOCKER_LOG}"
 OUTPUT=$(bash "${ROOT}/tests/image-build.sh" 2>&1)
 STATUS=$?
-if [[ ${STATUS} -eq 0 ]] && grep -q "^image rm open-webui-test:${OWNER}" "${FAKE_DOCKER_LOG}" && grep -q -E "^build --target open-webui --build-arg OPEN_WEBUI_SOURCE=[0-9a-f]{16} -t open-webui-test:${OWNER} \." "${FAKE_DOCKER_LOG}"; then
+if [[ ${STATUS} -eq 0 ]] && grep -q "^image rm open-webui-test:${OWNER}" "${FAKE_DOCKER_LOG}" && grep -q -E "^build --target open-webui --build-arg OPEN_WEBUI_SOURCE=[0-9a-f]{16} --build-arg OPEN_WEBUI_RELEASE=v9\.9\.9 -t open-webui-test:${OWNER} \." "${FAKE_DOCKER_LOG}" && grep -q "^rm -f open-webui-e2e-${OWNER}-release-probe " "${FAKE_DOCKER_LOG}"; then
     _pass "image_build_builds_the_private_image_of_the_checkout"
 else
-    _fail "image_build_builds_the_private_image_of_the_checkout" "exit ${STATUS}: ${OUTPUT: -300}; $(cat "${FAKE_DOCKER_LOG}")"
+    _fail "image_build_builds_the_private_image_of_the_checkout" "exit ${STATUS}: ${OUTPUT}; $(cat "${FAKE_DOCKER_LOG}")"
 fi
 : > "${FAKE_DOCKER_LOG}"
 OUTPUT=$(FAKE_RM=fail bash "${ROOT}/tests/image-build.sh" 2>&1)
 STATUS=$?
 if [[ ${STATUS} -ne 0 ]] && ! grep -q '^build ' "${FAKE_DOCKER_LOG}"; then _pass "image_build_stops_when_the_old_image_cannot_be_removed"; else _fail "image_build_stops_when_the_old_image_cannot_be_removed" "exit ${STATUS}: ${OUTPUT: -300}"; fi
+# an image whose Open WebUI is not the latest release fails the build
+: > "${FAKE_DOCKER_LOG}"
+OUTPUT=$(FAKE_VERSION=9.9.8 bash "${ROOT}/tests/image-build.sh" 2>&1)
+STATUS=$?
+if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"the image carries 9.9.8, the latest release is v9.9.9"* ]] && grep -q "^rm -f open-webui-e2e-${OWNER}-release-probe " "${FAKE_DOCKER_LOG}"; then _pass "image_build_fails_when_the_image_carries_another_release"; else _fail "image_build_fails_when_the_image_carries_another_release" "exit ${STATUS}: ${OUTPUT}; $(cat "${FAKE_DOCKER_LOG}")"; fi
+# a release probe that a killed build left holds the image: the build removes it before the image
+: > "${FAKE_DOCKER_LOG}"
+OUTPUT=$(FAKE_LABEL_IDS=probe1 bash "${ROOT}/tests/image-build.sh" 2>&1)
+STATUS=$?
+PROBE_LINE=$(grep -n -m 1 "^rm -f probe1 " "${FAKE_DOCKER_LOG}" | cut -d: -f1)
+IMAGE_LINE=$(grep -n -m 1 "^image rm open-webui-test:${OWNER} " "${FAKE_DOCKER_LOG}" | cut -d: -f1)
+if [[ ${STATUS} -eq 0 && -n "${PROBE_LINE}" && -n "${IMAGE_LINE}" && ${PROBE_LINE} -lt ${IMAGE_LINE} ]] && grep -q -F -- "ps -a --quiet --filter name=^/open-webui-e2e-${OWNER}-release-probe\$ --filter ancestor=open-webui-test:${OWNER} " "${FAKE_DOCKER_LOG}"; then _pass "image_build_removes_a_release_probe_left_by_a_killed_build_before_the_image"; else _fail "image_build_removes_a_release_probe_left_by_a_killed_build_before_the_image" "exit ${STATUS}: ${OUTPUT}; $(cat "${FAKE_DOCKER_LOG}")"; fi
 # the shared tags are never read: no call of any test script names mwaeckerlin/open-webui, so a
 # build of that tag in between cannot change what is checked
 : > "${FAKE_DOCKER_LOG}"

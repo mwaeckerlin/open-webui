@@ -299,6 +299,15 @@ if [[ ! -s "${LOG}" || "${FAILURES}" -ne 0 ]]; then
 else
     echo "  PASS  log_names_no_failed_request_to_the_outside"
 fi
+# the page names only the status of the failed embedding; the log names the
+# address that answered it
+NAMED=$(grep -c "url='http://${E2E_LITELLM_HOST}:4000/v1/embeddings'" "${LOG}")
+if [[ "${NAMED}" -gt 0 ]]; then
+    echo "  PASS  log_names_the_address_of_the_failed_embedding"
+else
+    echo "  FAIL  log_names_the_address_of_the_failed_embedding: no line names ${E2E_LITELLM_HOST}:4000/v1/embeddings in ${LOG}"
+    FAIL=1
+fi
 
 # the calls LiteLLM recorded, as Open WebUI sent them, for the operator of LiteLLM
 "${COMPOSE[@]}" run --rm --entrypoint /opt/open-webui/venv/bin/python check -c \

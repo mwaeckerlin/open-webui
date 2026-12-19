@@ -1,7 +1,7 @@
 {
   "name": "@mwaeckerlin/open-webui",
-  "version": "1.0.16",
-  "description": "Docker image of Open WebUI from the latest upstream release: LiteLLM as the only model backend for chat, embeddings and speech to text, sign-in through the trusted header of Authentik, on musl without PyTorch, no telemetry, no shell",
+  "version": "1.0.17",
+  "description": "Docker image of Open WebUI from the latest upstream release: LiteLLM as the only model backend for chat, embeddings and speech to text, sign-in through Authentik by its trusted header or by OpenID Connect, the files of each user in his home, on musl without PyTorch, no telemetry, no shell",
   "scripts": {
     "build": "docker compose build",
     "build:doc": "plantuml -tsvg ARCHITECTURE.md",
@@ -21,6 +21,7 @@
     "test:audit": "bash tests/audit-check.sh",
     "lock:security": "docker build --target security-lock --output type=local,dest=build/security-lock . && cp build/security-lock/security-overrides.txt security-overrides.txt",
     "test:e2e": "bash tests/run-e2e.sh",
-    "test:e2e:previous": "bash tests/run-e2e.sh --previous"
+    "test:e2e:previous": "bash tests/run-e2e.sh --previous",
+    "test:homes": "bash tests/run-homes.sh"
   }
 }

@@ -106,7 +106,10 @@ def picture(page: Page, name):
 
 
 def api(page: Page, path):
-    """The answer of the API of Open WebUI with the session of the page."""
+    """The answer of the API of Open WebUI with the session of the page: since
+    0.14.2 the session of a browser lives in the cookie `token`, which the
+    browser sends with the request, and the page keeps no token of its own."""
     return page.evaluate(
-        "path => fetch(path, {headers: {Authorization: 'Bearer ' + localStorage.token}}).then(response => response.json())",
+        "path => fetch(path, {credentials: 'same-origin'}).then(response => response.ok ? response.json()"
+        " : response.text().then(text => { throw new Error(`${path}: ${response.status} ${text}`); }))",
         path)

@@ -8,16 +8,24 @@ ARG RAG_TOKENIZER_MODEL="sentence-transformers/all-MiniLM-L6-v2"
 # Left out of upstream's lock file, with every package the lock lists only for
 # them: the local models (PyTorch is not in the lock), the OCR of images in
 # PDF documents and the Playwright web loader.
-ARG LEFT_OUT_PACKAGES="sentence-transformers faster-whisper onnxruntime accelerate colbert-ai av rapidocr opencv-python-headless playwright"
+ARG LEFT_OUT_PACKAGES="sentence-transformers faster-whisper onnxruntime accelerate av rapidocr opencv-python-headless playwright"
 
 #### source: the latest upstream release ####
 FROM mwaeckerlin/very-base AS source
 RUN $PKG_INSTALL ca-certificates curl
-# The release redirect names the latest tag; the archive of that tag is one
-# download that is repeated when it breaks.
-RUN latest="$(curl -fsSI --retry 10 --retry-all-errors --retry-delay 10 https://github.com/open-webui/open-webui/releases/latest \
-        | tr -d '\r' | sed -n 's|^[Ll]ocation:.*/tag/\([^[:space:]]*\).*|\1|p')" \
+# The feed of the releases changes with every new release. BuildKit fetches it
+# on every build and builds the download below again when it changed, so a
+# cached layer never keeps an older release.
+ADD https://github.com/open-webui/open-webui/releases.atom /tmp/releases.atom
+# The tag to build: OPEN_WEBUI_RELEASE when the build names one (tests/image-build.sh
+# names the latest), else the tag the release redirect names. The archive of
+# that tag is one download that is repeated when it breaks.
+ARG OPEN_WEBUI_RELEASE=""
+RUN latest="${OPEN_WEBUI_RELEASE:-$(curl -fsSI --retry 10 --retry-all-errors --retry-delay 10 https://github.com/open-webui/open-webui/releases/latest \
+        | tr -d '\r' | sed -n 's|^[Ll]ocation:.*/tag/\([^[:space:]]*\).*|\1|p')}" \
     && test -n "${latest}" \
+    && case "${latest}" in v[0-9]*.[0-9]*) ;; *) echo "OPEN_WEBUI_RELEASE=${latest} is no release tag such as v0.14.0"; exit 1 ;; esac \
+    && case "${latest}" in *[!A-Za-z0-9.-]*) echo "OPEN_WEBUI_RELEASE=${latest} holds characters no release tag holds"; exit 1 ;; esac \
     && echo "**** Open WebUI latest release: ${latest}" \
     && curl -fL --retry 10 --retry-all-errors --retry-delay 10 --connect-timeout 30 \
          -o /tmp/open-webui.tar.gz "https://github.com/open-webui/open-webui/archive/refs/tags/${latest}.tar.gz" \
@@ -176,13 +184,14 @@ COPY --from=source /src/backend /app/backend
 COPY --from=source /src/package.json /src/CHANGELOG.md /app/
 COPY --from=frontend /app/build /app/build
 COPY bin/start.py /opt/open-webui/bin/start.py
+COPY bin/open_webui_homes.py bin/open_webui_homes_app.py /opt/open-webui/bin/
 COPY bin/collect-runtime.py /opt/build/collect-runtime.py
 RUN /opt/open-webui/venv/bin/python -m compileall -q /app/backend /opt/open-webui/bin
 # the variables Open WebUI reads: the start takes NAME_FILE as a secret only
 # for such a NAME
 RUN /opt/open-webui/venv/bin/python /opt/open-webui/bin/start.py --list-variables /app/backend/open_webui /opt/open-webui/variables.txt
 # The runtime closure: the shared libraries of every binary below
-# /opt/open-webui, ffmpeg with ffprobe for pydub, pandoc, and libsndfile,
+# /opt/open-webui, ffmpeg with ffprobe for the audio conversion, pandoc, and libsndfile,
 # which soundfile opens at import by the name libsndfile.so.
 RUN /opt/open-webui/venv/bin/python /opt/build/collect-runtime.py /runtime \
       --scan /opt/open-webui \

@@ -32,6 +32,13 @@ $DATA_DIR/.webui_secret_key once and reuses it at every later start, so a new
 container keeps every session valid. Then the process becomes uvicorn, with
 no shell in between.
 
+With OPEN_WEBUI_HOMES, the files of every user go to his home
+(open_webui_homes): the start checks those settings, switches off the
+access of administrators to the content of other users unless the operator
+sets it, sets the umask of OPEN_WEBUI_UMASK, 0007 by default, raises the soft
+limit of open files to the hard limit, removes the private folders an earlier
+server left in the temporary folder, and uvicorn serves open_webui_homes_app. OPEN_WEBUI_UMASK applies without the homes too.
+
     start.py                             start Open WebUI
     start.py --health                    exit 0 when Open WebUI answers /health
     start.py --list-variables SRC OUT    write the variables the Python source
@@ -53,6 +60,11 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+BIN_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+if BIN_DIRECTORY not in sys.path:
+    sys.path.insert(0, BIN_DIRECTORY)
+import open_webui_homes  # noqa: E402
 
 SUFFIX = "_FILE"
 PORT = "8080"
@@ -176,6 +188,7 @@ def unusable_settings(environment):
         problems.append("PDF_EXTRACT_IMAGES=true reads the text in the images of PDF documents with a local model, "
                         "which this image does not carry; set CONTENT_EXTRACTION_ENGINE=tika with TIKA_SERVER_URL, "
                         "or PDF_EXTRACT_IMAGES=false")
+    problems.extend(open_webui_homes.problems(environment))
     return problems
 
 
@@ -248,9 +261,13 @@ def secret_key(environment):
 
 
 def command(environment, arguments=()):
-    """The uvicorn command line of upstream's start.sh, on the fixed port."""
+    """The uvicorn command line of upstream's start.sh, on the fixed port; with
+    the homes it serves the application of open_webui_homes_app."""
+    application = ["open_webui.main:app"]
+    if environment.get(open_webui_homes.HOMES):
+        application = ["open_webui_homes_app:app", "--app-dir", BIN_DIRECTORY]
     return [
-        sys.executable, "-m", "uvicorn", "open_webui.main:app",
+        sys.executable, "-m", "uvicorn", *application,
         "--host", "0.0.0.0",
         "--port", PORT,
         "--forwarded-allow-ips", environment.get("FORWARDED_ALLOW_IPS") or "*",
@@ -313,9 +330,13 @@ def stored_records(backend=BACKEND_DIRECTORY):
                      for base in await Knowledges.get_knowledge_bases()]
         for user in administrators:
             auth = await Auths.get_auth_by_id(user.id)
-            if auth is not None and auth.active:
-                token = create_token({"id": user.id, "typ": "automation", "session_stamp": auth.session_stamp},
-                                     expires_delta=TOKEN_VALIDITY)
+            # Open WebUI 0.14.1 marks an account that may not sign in by archived_at
+            if auth is not None and user.archived_at is None:
+                claims = {"id": user.id, "typ": "automation", "session_stamp": auth.session_stamp}
+                # with the homes, the guard passes this token to the files of every user
+                if os.environ.get(open_webui_homes.HOMES):
+                    claims[open_webui_homes.REINDEX_CLAIM] = True
+                token = create_token(claims, expires_delta=TOKEN_VALIDITY)
                 return Records(user.email, len(accounts), len(administrators), files, memories, token, knowledge)
         return Records(None, len(accounts), len(administrators), files, memories, None, knowledge)
 
@@ -369,8 +390,8 @@ def without_administrator(records):
                 "needs an active one; set the column role of one account in the table user of the database to admin "
                 "and run --reindex again")
     return (f"start: none of the {records.administrators} administrators of Open WebUI is active, and the reindex "
-            "needs an active one; set the column active of one of them in the table auth of the database to true "
-            "and run --reindex again")
+            "needs an active one; set the column archived_at of one of them in the table user of the database to "
+            "null and run --reindex again")
 
 
 def reindex(base=f"http://127.0.0.1:{PORT}", records=stored_records):
@@ -466,8 +487,19 @@ def main():
         # Open WebUI requires at import
         os.environ.update(secret_key(secrets_from_files(dict(os.environ), known_variables())))
         return reindex()
-    environment = check_settings(dict(os.environ))
+    for warning in open_webui_homes.without_effect(os.environ):
+        print(f"start: warning: {warning}", file=sys.stderr, flush=True)
+    environment = check_settings(open_webui_homes.defaults(dict(os.environ)))
     environment = secret_key(litellm_for_documents_and_speech(secrets_from_files(environment, known_variables())))
+    umask = environment.get(open_webui_homes.UMASK)
+    if umask:
+        os.umask(int(umask, 8))
+    if environment.get(open_webui_homes.HOMES):
+        open_webui_homes.raise_open_file_limit()
+        removed = open_webui_homes.remove_leftovers()
+        if removed:
+            print(f"start: removed {len(removed)} private folders an earlier server left in the temporary folder: "
+                  f"{', '.join(removed)}", flush=True)
     os.chdir(BACKEND_DIRECTORY)
     program = command(environment, arguments)
     os.execve(program[0], program, environment)

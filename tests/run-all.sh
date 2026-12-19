@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the image once and runs every test group of package.json in turn; a
 # red group does not stop the groups after it, so one run names everything
-# there is to repair. `image` and `e2e` test the image `build` built.
+# there is to repair. `image`, `audit`, `e2e` and `homes` test the image `build` built.
 #
 # The image carries the hash of the files its build copies as the label
 # org.mwaeckerlin.open-webui.source. `image` and `e2e` run only against an
@@ -24,11 +24,11 @@ source tests/stack.sh
 IMAGE="${PRIVATE_IMAGE}"
 LABEL="org.mwaeckerlin.open-webui.source"
 
-GROUPS_IN_ORDER=(build docs compose stack unprivileged unit image audit e2e)
-NEEDS_IMAGE=(image audit e2e)
+GROUPS_IN_ORDER=(build docs compose stack unprivileged unit image audit e2e homes)
+NEEDS_IMAGE=(image audit e2e homes)
 UPGRADE_PATH=false
-FROM="${GROUPS_IN_ORDER[0]}"
-TO="${GROUPS_IN_ORDER[-1]}"
+FROM=""
+TO=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --list) printf '%s\n' "${GROUPS_IN_ORDER[@]}"; exit 0 ;;
@@ -57,6 +57,9 @@ if [[ "${UPGRADE_PATH}" == true ]]; then
     GROUPS_IN_ORDER=(build unit image e2e)
     export E2E_UPGRADE_ONLY=true
 fi
+# the groups of the run, from its first to its last, unless --from or --to names another
+FROM="${FROM:-${GROUPS_IN_ORDER[0]}}"
+TO="${TO:-${GROUPS_IN_ORDER[-1]}}"
 FIRST=$(index "${FROM}") || exit 2
 LAST=$(index "${TO}") || exit 2
 if [[ ${FIRST} -gt ${LAST} ]]; then

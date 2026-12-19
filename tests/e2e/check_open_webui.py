@@ -422,12 +422,21 @@ def first():
     status, text, _ = request("GET", URL + "/api/v1/auths/")
     check("api_without_session_refused", status == 401, f"status {status}: {text[:200]}")
 
+    # since 0.14.2 a client outside the browser gets its token in the answer and
+    # no cookie; a browser gets the cookies of its session and no token
     status, admin, response = sign_in(ADMIN, "E2E Admin")
     token = admin.get("token", "")
     check("signin_with_header_first_user_is_admin",
           status == 200 and token and admin.get("email") == ADMIN and admin.get("role") == "admin"
-          and admin.get("name") == "E2E Admin" and "token=" in (response.get("Set-Cookie") or ""),
+          and admin.get("name") == "E2E Admin" and not response.get_all("Set-Cookie"),
           f"status {status}: {json.dumps(admin)[:300]}")
+
+    status, text, response = request("POST", URL + "/api/v1/auths/signin", {"email": "", "password": ""},
+                                     {EMAIL: ADMIN, "Sec-Fetch-Site": "same-origin"})
+    cookies = {cookie.split("=", 1)[0] for cookie in response.get_all("Set-Cookie") or []}
+    check("signin_with_header_from_the_browser_sets_the_session_cookies",
+          status == 200 and {"token", "refresh_token"} <= cookies and not parsed(text).get("token"),
+          f"status {status}: {text[:200]} cookies: {sorted(cookies)}")
 
     status, text, _ = request("GET", URL + "/api/v1/auths/", headers=session(token, ADMIN))
     check("session_of_the_header_user", status == 200 and parsed(text).get("email") == ADMIN,

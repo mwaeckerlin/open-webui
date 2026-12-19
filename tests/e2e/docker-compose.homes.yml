@@ -1,0 +1,183 @@
+# End-to-end stack of tests/run-homes.sh, the per-user homes: the image under
+# test first with the trusted header of Authentik on a data volume, as
+# deployed before the homes, then on the same volume with OPEN_WEBUI_HOMES and
+# the sign-in through OpenID Connect against Keycloak, which stands in for
+# Authentik. The stand-in of tests/e2e/stand_in.py answers the chats and
+# llama.cpp of tests/e2e/embedding embeds the documents. The network is
+# internal; the passwords, the keys and the client secret are test values of
+# this stack only, which tests/run-homes.sh sets.
+
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  open-webui.e2e-owner: ${E2E_OWNER:?tests/run-homes.sh sets the owner of the checkout}
+
+x-hardening: &hardening
+  labels: *labels
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - homes
+
+x-open-webui: &open-webui
+  <<: *hardening
+  image: ${HOMES_IMAGE:?tests/run-homes.sh tags the image under test}
+  init: true
+
+services:
+  keycloak:
+    <<: *hardening
+    build: keycloak
+    image: ${HOMES_KEYCLOAK_IMAGE:?tests/run-homes.sh names the image of Keycloak}
+    command: [start-dev, --import-realm]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${HOMES_KEYCLOAK_PASSWORD:?tests/run-homes.sh sets the password of the administrator}
+      KC_HEALTH_ENABLED: "true"
+      HOMES_PASSWORD: ${HOMES_PASSWORD:?tests/run-homes.sh sets the password of the users}
+      HOMES_SECRET: ${HOMES_OIDC_SECRET:?tests/run-homes.sh sets the client secret}
+      HOMES_REDIRECT_URI: http://homes:8080/oauth/oidc/login/callback
+    # the image has bash and no HTTP client: the readiness of its management port through /dev/tcp
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && while read -r line <&3; do case $$line in *'\"UP\"'*) exit 0 ;; esac; done; exit 1"]
+      interval: 5s
+      timeout: 5s
+      start_period: 120s
+      retries: 30
+
+  # the deployment before the homes, with the user and the sign-in of docker-compose.yml
+  header:
+    <<: *open-webui
+    user: "100:1000"
+    group_add:
+      - "500"
+    environment:
+      WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-authentik-email
+      WEBUI_AUTH_TRUSTED_NAME_HEADER: X-authentik-name
+      # the administrator stores a webhook for every user at the stand-in, an
+      # address of the internal network, which Open WebUI refuses without it
+      ENABLE_LOCAL_WEB_FETCH: "true"
+      # since 0.14.2 the token of a sign-in expires after 15 minutes; the check
+      # keeps the tokens of its accounts through every phase
+      ACCESS_TOKEN_MAX_AGE: 24h
+    volumes:
+      - data:/data
+
+  # the deployment with the homes: uid 100 with group 500, which the homes grant
+  # access to, and the sign-in through OpenID Connect alone
+  homes:
+    <<: *open-webui
+    user: "100:500"
+    secrets:
+      - oidc_client_secret
+    environment:
+      OPEN_WEBUI_HOMES: /home
+      OPEN_WEBUI_HOME_SUBDIR: ai/open-webui
+      OAUTH_SUB_CLAIM: preferred_username
+      OAUTH_USERNAME_CLAIM: preferred_username
+      OAUTH_MERGE_ACCOUNTS_BY_EMAIL: "true"
+      ENABLE_OAUTH_SIGNUP: "true"
+      OAUTH_CLIENT_ID: open-webui
+      OAUTH_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      OPENID_PROVIDER_URL: http://keycloak:8080/realms/open-webui/.well-known/openid-configuration
+      OPENID_REDIRECT_URI: http://homes:8080/oauth/oidc/login/callback
+      OAUTH_CODE_CHALLENGE_METHOD: S256
+      ENABLE_LOGIN_FORM: "false"
+      ENABLE_PASSWORD_AUTH: "false"
+      # bob creates the knowledge base the administrator must not reach, and
+      # shares it with her for writing
+      USER_PERMISSIONS_WORKSPACE_KNOWLEDGE_ACCESS: "true"
+      USER_PERMISSIONS_WORKSPACE_KNOWLEDGE_ALLOW_SHARING: "true"
+      # bob and the administrator share notes, folders and channels with each other
+      USER_PERMISSIONS_NOTES_ALLOW_SHARING: "true"
+      USER_PERMISSIONS_FOLDERS_ALLOW_SHARING: "true"
+      ENABLE_CHANNELS: "true"
+      # bob keeps prompts, which he shares with her, automations, tasks and an API
+      # key, which the administrator must not reach
+      USER_PERMISSIONS_WORKSPACE_PROMPTS_ACCESS: "true"
+      USER_PERMISSIONS_WORKSPACE_PROMPTS_ALLOW_SHARING: "true"
+      USER_PERMISSIONS_FEATURES_AUTOMATIONS: "true"
+      # bob keeps models of his workspace, which he shares with her
+      USER_PERMISSIONS_WORKSPACE_MODELS_ACCESS: "true"
+      USER_PERMISSIONS_WORKSPACE_MODELS_ALLOW_SHARING: "true"
+      ENABLE_TASKS: "true"
+      # the webhooks deliver their events to the stand-in, an address of the
+      # internal network, which Open WebUI refuses without it
+      ENABLE_LOCAL_WEB_FETCH: "true"
+      ENABLE_API_KEYS: "true"
+      USER_PERMISSIONS_FEATURES_API_KEYS: "true"
+      # the stand-in transcribes the recordings and speaks the texts; JSON is the body it reads
+      AUDIO_STT_OPENAI_API_REQUEST_FORMAT: json
+      AUDIO_TTS_ENGINE: openai
+      AUDIO_TTS_OPENAI_API_BASE_URL: http://stand-in:8000/v1
+      AUDIO_TTS_OPENAI_API_KEY: homes-e2e-stand-in-key
+      OPENAI_API_BASE_URL: http://stand-in:8000/v1
+      OPENAI_API_KEY: homes-e2e-stand-in-key
+      RAG_OPENAI_API_BASE_URL: http://embedding:8080/v1
+      RAG_OPENAI_API_KEY: homes-e2e-embedding-key
+      # small enough that the check sends a body above it whole before it reads the refusal
+      OPEN_WEBUI_HOMES_BODY_LIMIT: "65536"
+      # since 0.14.2 the token of a sign-in expires after 15 minutes; the check
+      # keeps the tokens of its accounts through every phase
+      ACCESS_TOKEN_MAX_AGE: 24h
+      # the last phase restarts the homes with the Python code of administrators
+      # and with the chats of all users for administrators; without a value
+      # ENABLE_ADMIN_CHAT_ACCESS comes from tests/run-homes.sh, and is not set
+      # in the container where the script does not set it
+      OPEN_WEBUI_HOMES_ALLOW_ADMIN_CODE: ${HOMES_ALLOW_ADMIN_CODE:-false}
+      OPEN_WEBUI_HOMES_ALLOW_ADMIN_ACCESS: ${HOMES_ALLOW_ADMIN_ACCESS:-false}
+      ENABLE_ADMIN_CHAT_ACCESS:
+      # the phase bypass opens every model of the connections to every user
+      BYPASS_MODEL_ACCESS_CONTROL: ${HOMES_BYPASS_MODEL_ACCESS_CONTROL:-false}
+    volumes:
+      - data:/data
+      - homes:/home
+
+  stand-in:
+    <<: *hardening
+    image: ${HOMES_CHECK_IMAGE:?tests/run-homes.sh names the image of the test client}
+    user: "100:500"
+    entrypoint: ["/opt/open-webui/venv/bin/python", "/opt/open-webui-tests/stand_in.py"]
+    healthcheck:
+      disable: true
+
+  embedding:
+    <<: *hardening
+    build: embedding
+    image: ${HOMES_EMBEDDING_IMAGE:?tests/run-homes.sh names the image of the embedding server}
+
+  check:
+    <<: *hardening
+    build:
+      context: .
+      args:
+        OPEN_WEBUI_IMAGE: ${HOMES_IMAGE:?tests/run-homes.sh tags the image under test}
+    image: ${HOMES_CHECK_IMAGE:?tests/run-homes.sh names the image of the test client}
+    user: "100:500"
+    entrypoint: ["/opt/open-webui/venv/bin/python", "/opt/open-webui-tests/check_homes.py"]
+    environment:
+      HOMES_PASSWORD: ${HOMES_PASSWORD:?tests/run-homes.sh sets the password of the users}
+    healthcheck:
+      disable: true
+    volumes:
+      - data:/data
+      - homes:/home
+      - state:/state
+
+secrets:
+  oidc_client_secret:
+    environment: HOMES_OIDC_SECRET
+
+volumes:
+  data:
+    labels: *labels
+  homes:
+    labels: *labels
+  state:
+    labels: *labels
+
+networks:
+  homes:
+    internal: true
+    labels: *labels

@@ -48,6 +48,10 @@ x-open-webui-environment: &open-webui-environment
   # engine to it for the text in the images of a PDF document
   TIKA_SERVER_URL: http://tika:9998
   TIKA_SERVER_VERSION: "4"
+  # since 0.14.2 the token of a sign-in expires after 15 minutes; the check
+  # signs in once and uses the token through every phase, which together run
+  # longer while the machine queue pauses them
+  ACCESS_TOKEN_MAX_AGE: 24h
 
 services:
   open-webui:

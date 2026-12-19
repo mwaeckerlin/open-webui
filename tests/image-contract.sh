@@ -196,8 +196,8 @@ fi
 # and the vector database with a round trip
 IMPORTS=$(_python '
 import importlib
-for name in ("chromadb", "soundfile", "pydub", "re2", "sentencepiece", "tokenizers",
-             "tiktoken", "pyarrow", "pandas", "lxml", "psycopg", "oracledb", "brotlicffi", "google_crc32c"):
+for name in ("chromadb", "soundfile", "re2", "sentencepiece", "tokenizers",
+             "tiktoken", "pyarrow", "pandas", "lxml", "psycopg", "oracledb", "brotli", "google_crc32c"):
     importlib.import_module(name)
 import chromadb
 client = chromadb.PersistentClient(path="/tmp/chroma")
@@ -215,7 +215,7 @@ import os
 variables = open("/opt/open-webui/variables.txt").read().split()
 print(sorted(name for name in os.listdir("/opt/open-webui/bin") if name != "__pycache__"), len(variables) > 100,
       all(name in variables for name in ("OPENAI_API_KEY", "WEBUI_SECRET_KEY")), os.environ["WEBUI_AUTH"], os.environ["ENABLE_SIGNUP"])')
-if [[ "${START}" == "['start.py'] True True true false" ]]; then
+if [[ "${START}" == "['open_webui_homes.py', 'open_webui_homes_app.py', 'start.py'] True True true false" ]]; then
     _pass "start_and_variable_list_without_build_helper"
 else
     _fail "start_and_variable_list_without_build_helper" "bin, list, required, WEBUI_AUTH, ENABLE_SIGNUP: ${START}"
