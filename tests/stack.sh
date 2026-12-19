@@ -157,3 +157,92 @@ stack_finish() {
     fi
     exit "${status}"
 }
+
+# pull_retrying <command>...: runs a command that pulls images, such as `docker build`,
+# `docker pull`, `docker compose pull` or `docker compose build`, and runs it again when
+# a registry answered with a status 5xx. Docker Hub answers 502, 503 or 504 now and then,
+# and such an answer says nothing about the image under test. The command runs at most
+# PULL_ATTEMPTS times, 4 by default, and waits PULL_RETRY_DELAY seconds, 15 by default,
+# times the number of the failed attempt before the next one, 15, 30 and 45 seconds by
+# default: a hiccup that ends within those 90 seconds passes, and a registry that stays
+# down fails the run after the fourth attempt. Every other failure ends at once with the
+# status of the command, a 429 of the rate limit and an unknown image among them;
+# tests/audit.py follows the same rule. The output appears while the command runs, and
+# a temporary file keeps it for the check. An INT or TERM ends the command, waits for
+# it, removes the file and reaches the trap the caller set, or ends the caller.
+REGISTRY_5XX='(unexpected HTTP status|status code|response status)[: ]+5[0-9]{2}|5[0-9]{2} (Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error)'
+PULL_CHILD=""
+PULL_FOLLOW=""
+PULL_LOG=""
+PULL_TRAPS=""
+pull_retrying() {
+    local name value attempt status
+    for name in PULL_ATTEMPTS PULL_RETRY_DELAY; do
+        value="${!name:-}"
+        if [[ -n "${value}" && ! "${value}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "FAIL  ${name} is '${value}', which is no positive whole number; set it to one, or remove it for the default" >&2
+            return 2
+        fi
+    done
+    local attempts="${PULL_ATTEMPTS:-4}" delay="${PULL_RETRY_DELAY:-15}"
+    if ! PULL_LOG=$(mktemp); then
+        echo "no temporary file for the output of $1, so it does not run" >&2
+        return 1
+    fi
+    PULL_TRAPS=$(trap -p INT TERM)
+    trap 'pull_signal INT' INT
+    trap 'pull_signal TERM' TERM
+    for ((attempt = 1; ; attempt++)); do
+        "$@" > "${PULL_LOG}" 2>&1 &
+        PULL_CHILD=$!
+        tail -n +1 -f --pid="${PULL_CHILD}" "${PULL_LOG}" &
+        PULL_FOLLOW=$!
+        wait "${PULL_CHILD}"
+        status=$?
+        PULL_CHILD=""
+        # pull_signal ran and a trap of the caller returned: pull_restore has run already
+        [[ -z "${PULL_LOG}" ]] && return "${status}"
+        wait "${PULL_FOLLOW}"
+        PULL_FOLLOW=""
+        [[ -z "${PULL_LOG}" ]] && return "${status}"
+        if [[ ${status} -eq 0 || ${attempt} -ge ${attempts} ]] || ! grep -q -E "${REGISTRY_5XX}" "${PULL_LOG}"; then
+            break
+        fi
+        echo "  a registry answered with a status 5xx: attempt $((attempt + 1)) of ${attempts} in $((attempt * delay)) seconds" >&2
+        # the wait between the attempts, which an interrupt ends at once
+        sleep "$((attempt * delay))" &
+        PULL_CHILD=$!
+        wait "${PULL_CHILD}"
+        PULL_CHILD=""
+        [[ -z "${PULL_LOG}" ]] && return "${status}"
+    done
+    pull_restore
+    return "${status}"
+}
+
+# pull_restore: removes the output of pull_retrying and gives the caller its traps back
+pull_restore() {
+    rm -f "${PULL_LOG}"
+    PULL_LOG=""
+    trap - INT TERM
+    eval "${PULL_TRAPS}"
+    PULL_TRAPS=""
+}
+
+# pull_signal <INT|TERM>: the trap of pull_retrying. A command that runs in the background
+# of a script ignores INT, so it gets the default signal of kill, TERM; the signal then
+# reaches the caller's trap
+pull_signal() {
+    if [[ -n "${PULL_CHILD}" ]]; then
+        kill "${PULL_CHILD}" 2> /dev/null
+        wait "${PULL_CHILD}" 2> /dev/null
+    fi
+    if [[ -n "${PULL_FOLLOW}" ]]; then
+        kill "${PULL_FOLLOW}" 2> /dev/null
+        wait "${PULL_FOLLOW}" 2> /dev/null
+    fi
+    PULL_CHILD=""
+    PULL_FOLLOW=""
+    pull_restore
+    kill -s "$1" "${BASHPID}"
+}

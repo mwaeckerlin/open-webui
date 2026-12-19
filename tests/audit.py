@@ -23,6 +23,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 import urllib.request
 
 IMAGE = os.environ.get("E2E_IMAGE", "")
@@ -49,6 +50,45 @@ def osv_max_pages():
         raise SystemExit(f"audit: AUDIT_OSV_MAX_PAGES is '{value}', which is no positive whole number; "
                          f"set the most OSV requests per query, {DEFAULT_MAX_PAGES} by default, or remove it")
     return int(value)
+
+
+# A build of the frontend pulls its base images, and Docker Hub answers 502, 503 or 504 now
+# and then; such an answer says nothing about the image under test. The rule of
+# pull_retrying of tests/stack.sh: the build runs again only after an answer 5xx of a
+# registry, at most PULL_ATTEMPTS times, 4 by default, and waits PULL_RETRY_DELAY seconds,
+# 15 by default, times the number of the failed attempt before the next one; every other
+# failure ends at once.
+REGISTRY_5XX = re.compile(r"(unexpected HTTP status|status code|response status)[: ]+5[0-9]{2}"
+                          r"|5[0-9]{2} (Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error)")
+PULL_SETTINGS = (("PULL_ATTEMPTS", 4), ("PULL_RETRY_DELAY", 15))
+
+
+def pull_settings():
+    """PULL_ATTEMPTS and PULL_RETRY_DELAY, each a positive whole number or its default."""
+    values = []
+    for name, default in PULL_SETTINGS:
+        value = os.environ.get(name, "")
+        if value and not re.fullmatch(r"[1-9][0-9]*", value):
+            raise SystemExit(f"audit: {name} is '{value}', which is no positive whole number; "
+                             f"set it to one, {default} by default, or remove it")
+        values.append(int(value) if value else default)
+    return values
+
+
+def pull_retrying(*command):
+    """run(*command), run again after an answer 5xx of a registry, up to PULL_ATTEMPTS times."""
+    attempts, delay = pull_settings()
+    attempt = 1
+    while True:
+        status, output, error = run(*command)
+        if not status or attempt >= attempts or not REGISTRY_5XX.search(output + error):
+            return status, output, error
+        print(f"audit: a registry answered with a status 5xx: attempt {attempt + 1} of {attempts} "
+              f"in {attempt * delay} seconds", file=sys.stderr, flush=True)
+        time.sleep(attempt * delay)
+        attempt += 1
+
+
 ADVISORY = re.compile(r"GHSA(?:-[0-9a-z]{4}){3}|PYSEC-\d{4}-\d+|CVE-\d{4}-\d+")
 KEPT = re.compile(r"^[\s#/*]*SECURITY-WORKAROUND:\s*kept\b")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -141,7 +181,7 @@ def resolves(entries, name, path):
 
 def npm_findings():
     """(package, version, advisory) of every finding of npm audit for the shipped packages."""
-    status, _, error = run("docker", "build", "--quiet", "--target", "frontend", "-t", FRONTEND, ".")
+    status, _, error = pull_retrying("docker", "build", "--quiet", "--target", "frontend", "-t", FRONTEND, ".")
     if status:
         raise SystemExit(f"audit: the frontend stage does not build: {error[-1500:]}")
     # npm audit exits 0 for a clean report and non-zero when it finds vulnerabilities: a non-zero

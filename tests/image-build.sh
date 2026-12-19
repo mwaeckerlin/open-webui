@@ -37,13 +37,8 @@ for id in ${LEFT}; do
 done
 stack_image_rm "${PRIVATE_IMAGE}" || exit 1
 
-BUILD=""
 interrupted() {
     trap - INT TERM
-    if [[ -n "${BUILD}" ]]; then
-        kill "${BUILD}" 2> /dev/null
-        wait "${BUILD}" 2> /dev/null
-    fi
     # a build that ended before the interrupt left an image that no run asked for
     stack_image_rm "${PRIVATE_IMAGE}" > /dev/null 2>&1
     exit "$1"
@@ -51,12 +46,11 @@ interrupted() {
 trap 'interrupted 130' INT
 trap 'interrupted 143' TERM
 
-docker build --target open-webui --build-arg "OPEN_WEBUI_SOURCE=${SOURCE}" \
-    --build-arg "OPEN_WEBUI_RELEASE=${RELEASE}" -t "${PRIVATE_IMAGE}" . &
-BUILD=$!
-wait "${BUILD}"
+# the build pulls the base images of Docker Hub, again after an answer 5xx; an interrupt
+# ends the build and waits for it in pull_retrying, then reaches interrupted
+pull_retrying docker build --target open-webui --build-arg "OPEN_WEBUI_SOURCE=${SOURCE}" \
+    --build-arg "OPEN_WEBUI_RELEASE=${RELEASE}" -t "${PRIVATE_IMAGE}" .
 STATUS=$?
-BUILD=""
 [[ ${STATUS} -eq 0 ]] || exit "${STATUS}"
 
 # the version the built image carries in /app/package.json, read from a container that never starts

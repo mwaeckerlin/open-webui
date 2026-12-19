@@ -96,7 +96,8 @@ refused_start() {
 }
 
 echo "==> Open WebUI per-user homes, compose project ${COMPOSE_PROJECT_NAME}"
-"${COMPOSE[@]}" build check keycloak embedding || exit 1
+# the builds pull their base images, again after an answer 5xx of the registry
+pull_retrying "${COMPOSE[@]}" build check keycloak embedding || exit 1
 # the first container on the volume of the homes fills it with the layout of the image
 "${COMPOSE[@]}" run --rm --no-deps check layout || FAIL=1
 

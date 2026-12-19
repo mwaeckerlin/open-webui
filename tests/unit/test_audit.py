@@ -216,5 +216,61 @@ class Reports(unittest.TestCase):
             self.stops(audit.python_findings, "cannot be listed")
 
 
+GATEWAY = (1, "", 'ERROR: failed to resolve source metadata for docker.io/mwaeckerlin/nodejs-build:latest: unexpected '
+              'status from HEAD request to https://registry-1.docker.io/v2/mwaeckerlin/nodejs-build/manifests/latest: '
+              '502 Bad Gateway')
+PIP = (1, "", 'ERROR: process "/bin/sh -c pip install x" did not complete successfully: exit code: 1')
+
+
+class Pulls(unittest.TestCase):
+    """The build of the frontend runs again only after an answer 5xx of a registry, up to the bound."""
+
+    def build(self, *answers, settings=None):
+        calls = []
+
+        def run(*command):
+            calls.append(command)
+            return answers[len(calls) - 1]
+        with mock.patch.object(audit, "run", run), mock.patch.object(audit.time, "sleep") as sleep, \
+                mock.patch.dict(os.environ, settings or {}):
+            result = audit.pull_retrying("docker", "build", ".")
+        return result, len(calls), [call.args[0] for call in sleep.call_args_list]
+
+    def test_a_build_answered_with_502_runs_again_with_a_growing_delay_until_it_succeeds(self):
+        self.assertEqual(self.build(GATEWAY, GATEWAY, (0, "built", "")), ((0, "built", ""), 3, [15, 30]))
+
+    def test_a_build_answered_with_5xx_ends_after_four_attempts_with_its_status(self):
+        self.assertEqual(self.build(*[GATEWAY] * 5), (GATEWAY, 4, [15, 30, 45]))
+
+    def test_a_build_that_fails_in_a_step_of_its_own_ends_at_once(self):
+        self.assertEqual(self.build(PIP, (0, "built", "")), (PIP, 1, []))
+
+    def test_the_bound_and_the_delay_follow_their_settings(self):
+        self.assertEqual(self.build(*[GATEWAY] * 3, settings={"PULL_ATTEMPTS": "2", "PULL_RETRY_DELAY": "1"}),
+                         (GATEWAY, 2, [1]))
+
+    def test_a_setting_that_is_no_positive_whole_number_stops_the_audit(self):
+        for name in ("PULL_ATTEMPTS", "PULL_RETRY_DELAY"):
+            for value in ("0", "-1", "x", "1.5", "015", "²"):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaises(SystemExit) as stop:
+                        self.build((0, "", ""), settings={name: value})
+                    self.assertIn(f"{name} is '{value}', which is no positive whole number", str(stop.exception))
+
+    def test_a_term_during_the_wait_between_two_attempts_ends_the_audit_with_143(self):
+        def sleep(seconds):
+            audit.interrupted(15, None)
+        with mock.patch.object(audit, "run", return_value=GATEWAY), mock.patch.object(audit.time, "sleep", sleep), \
+                mock.patch.object(audit, "INTERRUPTED", False), self.assertRaises(SystemExit) as stop:
+            audit.pull_retrying("docker", "build", ".")
+        self.assertEqual(stop.exception.code, 143)
+
+    def test_the_frontend_is_built_through_the_retry(self):
+        with producers(npm=(0, CLEAN)), mock.patch.object(audit, "FRONTEND", "front:1"), \
+                mock.patch.object(audit, "pull_retrying", return_value=(0, "", "")) as retrying:
+            audit.npm_findings()
+        self.assertEqual(retrying.call_args.args[:2], ("docker", "build"))
+
+
 if __name__ == "__main__":
     unittest.main()

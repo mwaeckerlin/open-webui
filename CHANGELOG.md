@@ -1,3 +1,5 @@
+- 2026-12-19 **1.0.19**
+    - The tests build and pull again when a registry answers with a status 5xx, in the build of the image under test, the build of the frontend for the audit and the end-to-end tests, up to four attempts, 15, 30 and 45 seconds apart (`PULL_ATTEMPTS`, `PULL_RETRY_DELAY`); a 502 of Docker Hub for the image of Tika had stopped a release before any test ran
 - 2026-12-19 **1.0.18**
     - With the homes, the channel webhook of an administrator posts only into a channel he manages, as the webhook of a user does; Open WebUI 0.14.3 let it post into every channel, so a webhook an administrator created before the homes in the channel of another user now answers 401 and posts nothing
 - 2026-12-19 **1.0.17**

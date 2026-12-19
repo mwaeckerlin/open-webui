@@ -788,6 +788,65 @@ _helper_call require_artifact the_artifact "${WORK}/absent.txt"
 if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"FAIL  the_artifact"* ]]; then _pass "missing_artifact_fails"; else _fail "missing_artifact_fails" "exit ${STATUS}: ${OUTPUT}"; fi
 _helper_call require_artifact the_artifact "${WORK}/log.txt"
 if [[ ${STATUS} -eq 0 ]]; then _pass "written_artifact_passes"; else _fail "written_artifact_passes" "exit ${STATUS}: ${OUTPUT}"; fi
+# pull_retrying of tests/stack.sh: a pull that a registry answers with a status 5xx runs
+# again, up to the bound of attempts; every other failure ends at once with the status
+# and the output of the command, and the temporary file of the output is gone. The
+# stand-in for the pull answers with the next line of its answers, worded as Docker Hub
+# and BuildKit word them, and fails with its own status 18
+cat > "${WORK}/fake-pull" <<'EOF'
+#!/usr/bin/env bash
+echo "pull $*" >> "${FAKE_DOCKER_LOG}"
+answer=$(head -n 1 "${FAKE_PULL_ANSWERS}")
+sed -i 1d "${FAKE_PULL_ANSWERS}"
+case "${answer}" in
+    ok) echo "pulled $*"; exit 0 ;;
+    build-*) echo "ERROR: failed to resolve source metadata for docker.io/library/python:3: unexpected status from HEAD request to https://registry-1.docker.io/v2/library/python/manifests/3: ${answer#build-}" >&2; exit 18 ;;
+    5*) echo "Error response from daemon: Head \"https://registry-1.docker.io/v2/apache/tika/manifests/latest-full\": received unexpected HTTP status: ${answer}" >&2; exit 18 ;;
+    ERROR*) echo "${answer}" >&2; exit 18 ;;
+    *) echo "Error response from daemon: ${answer}" >&2; exit 18 ;;
+esac
+EOF
+chmod +x "${WORK}/fake-pull"
+_stack_call() {
+    : > "${FAKE_DOCKER_LOG}"
+    rm -rf "${WORK}/pulltmp"
+    mkdir -p "${WORK}/pulltmp"
+    OUTPUT=$(TMPDIR="${WORK}/pulltmp" bash -c 'source "$1/tests/stack.sh"; shift; "$@"' _ "${ROOT}" "$@" 2>&1)
+    STATUS=$?
+}
+_pull() {
+    local name="$1" expected_status="$2" expected_pulls="$3" expected_text="$4" pulls
+    shift 4
+    printf '%s\n' "$@" > "${WORK}/pull-answers"
+    FAKE_PULL_ANSWERS="${WORK}/pull-answers" PULL_RETRY_DELAY=1 _stack_call pull_retrying "${WORK}/fake-pull" tika
+    pulls=$(grep -c '^pull tika$' "${FAKE_DOCKER_LOG}")
+    if [[ ${STATUS} -eq ${expected_status} && ${pulls} -eq ${expected_pulls} && "${OUTPUT}" == *"${expected_text}"* \
+          && -z "$(ls -A "${WORK}/pulltmp")" ]]; then
+        _pass "${name}"
+    else
+        _fail "${name}" "exit ${STATUS}, ${pulls} pulls, ${expected_pulls} expected, left $(ls -A "${WORK}/pulltmp"): ${OUTPUT}"
+    fi
+}
+_pull a_pull_that_succeeds_runs_once 0 1 "pulled tika" ok
+_pull a_pull_answered_with_502_and_503_runs_again_until_it_succeeds 0 3 "pulled tika" "502 Bad Gateway" "503 Service Unavailable" ok
+_pull a_build_whose_base_image_is_answered_with_504_runs_again 0 2 "pulled tika" "build-504 Gateway Timeout" ok
+_pull a_pull_answered_with_5xx_ends_after_four_attempts_with_its_status 18 4 "received unexpected HTTP status: 502 Bad Gateway" "502 Bad Gateway" "502 Bad Gateway" "502 Bad Gateway" "502 Bad Gateway" ok
+_pull a_pull_of_an_unknown_image_ends_at_once_with_its_status 18 1 "manifest unknown" "manifest for apache/tika:latest-full not found: manifest unknown" ok
+_pull a_pull_refused_by_the_rate_limit_ends_at_once_with_its_status 18 1 "429 Too Many Requests" "toomanyrequests: You have reached your pull rate limit. 429 Too Many Requests" ok
+_pull a_build_that_fails_in_a_step_of_its_own_ends_at_once_with_its_status 18 1 'ERROR: process "/bin/sh -c pip install x" did not complete successfully: exit code: 1' 'ERROR: process "/bin/sh -c pip install x" did not complete successfully: exit code: 1' ok
+# the bound and the delay are positive whole numbers; another value runs nothing and says so
+for setting in PULL_ATTEMPTS=0 PULL_ATTEMPTS=x PULL_RETRY_DELAY=0 PULL_RETRY_DELAY=-1 PULL_RETRY_DELAY=1.5; do
+    printf 'ok\n' > "${WORK}/pull-answers"
+    OUTPUT=$(env "${setting}" FAKE_PULL_ANSWERS="${WORK}/pull-answers" TMPDIR="${WORK}/pulltmp" \
+             bash -c 'source "$1/tests/stack.sh"; shift; "$@"' _ "${ROOT}" pull_retrying "${WORK}/fake-pull" tika 2>&1)
+    STATUS=$?
+    if [[ ${STATUS} -eq 2 && "${OUTPUT}" == *"${setting%%=*} is '${setting#*=}', which is no positive whole number"* ]] \
+        && [[ "$(cat "${WORK}/pull-answers")" == ok ]]; then
+        _pass "the_setting_${setting/=/_is_}_runs_no_pull_and_names_itself"
+    else
+        _fail "the_setting_${setting/=/_is_}_runs_no_pull_and_names_itself" "exit ${STATUS}: ${OUTPUT}"
+    fi
+done
 # the runner checks what it observes: the removal of a phase container, the reads of the logs,
 # the copy of the pictures and the record of the requests; none of them is silenced or ignored
 UNCHECKED=$(grep -n -E '^"\$\{COMPOSE\[@\]\}" (rm|logs|stop)( |$)|docker cp .*2>&1|\$\(container [a-z-]+\)\)?"' "${ROOT}/tests/run-e2e.sh" | grep -v -E '\|\| exit 1|\|\| FAIL=1')
@@ -975,9 +1034,16 @@ if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"which is no container id"* ]] && ! gre
 # the interrupt of the image build ends the build before the script exits, keeps the status of the
 # interrupt and leaves no image behind
 : > "${FAKE_DOCKER_LOG}"
-FAKE_BUILD_SLEEP=5 timeout --preserve-status --signal=TERM 2 bash "${ROOT}/tests/image-build.sh" > "${WORK}/interrupted.out" 2>&1
+# and no temporary file and no tail of pull_retrying of tests/stack.sh stays behind
+rm -rf "${WORK}/buildtmp"
+mkdir -p "${WORK}/buildtmp"
+FAKE_BUILD_SLEEP=5 TMPDIR="${WORK}/buildtmp" timeout --preserve-status --signal=TERM 2 bash "${ROOT}/tests/image-build.sh" > "${WORK}/interrupted.out" 2>&1
 STATUS=$?
-if [[ ${STATUS} -eq 143 ]] && grep -q "^build terminated" "${FAKE_DOCKER_LOG}"; then _pass "interrupt_during_the_build_ends_the_build_and_keeps_the_status"; else _fail "interrupt_during_the_build_ends_the_build_and_keeps_the_status" "exit ${STATUS}: $(cat "${FAKE_DOCKER_LOG}")"; fi
+FOLLOWERS=""
+for proc in /proc/[0-9]*; do
+    tr '\0' ' ' < "${proc}/cmdline" 2> /dev/null | grep -q -E "^tail .*${WORK}/buildtmp/" && FOLLOWERS+=" ${proc#/proc/}"
+done
+if [[ ${STATUS} -eq 143 && -z "$(ls -A "${WORK}/buildtmp")" && -z "${FOLLOWERS}" ]] && grep -q "^build terminated" "${FAKE_DOCKER_LOG}"; then _pass "interrupt_during_the_build_ends_the_build_and_keeps_the_status"; else _fail "interrupt_during_the_build_ends_the_build_and_keeps_the_status" "exit ${STATUS}, left $(ls -A "${WORK}/buildtmp"), tail${FOLLOWERS}: $(cat "${FAKE_DOCKER_LOG}")"; fi
 # green control: the same build without an interrupt
 : > "${FAKE_DOCKER_LOG}"
 OUTPUT=$(FAKE_BUILD_SLEEP=1 bash "${ROOT}/tests/image-build.sh" 2>&1)

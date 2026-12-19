@@ -77,7 +77,7 @@ STACK_CLEANUP=cleanup
 trap stack_finish EXIT
 
 if [[ "${E2E_IMAGE}" == "${E2E_PREVIOUS_IMAGE}" ]]; then
-    docker image inspect "${E2E_IMAGE}" > /dev/null 2>&1 || docker pull "${E2E_IMAGE}" || exit 1
+    docker image inspect "${E2E_IMAGE}" > /dev/null 2>&1 || pull_retrying docker pull "${E2E_IMAGE}" || exit 1
 fi
 stack_require_image "${E2E_IMAGE}" || exit 1
 mkdir -p "${ARTIFACTS}/screenshots"
@@ -116,8 +116,11 @@ browser() {
 }
 
 echo "==> Open WebUI end to end, compose project ${COMPOSE_PROJECT_NAME}"
-"${COMPOSE[@]}" build check || exit 1
-"${COMPOSE[@]}" build browser proxy embedding whisper || exit 1
+# the builds pull their base images, and `up` would pull Tika and the previous
+# release once, without a second attempt on an answer 5xx of the registry
+pull_retrying "${COMPOSE[@]}" build check || exit 1
+pull_retrying "${COMPOSE[@]}" build browser proxy embedding whisper || exit 1
+pull_retrying "${COMPOSE[@]}" pull --policy missing tika previous || exit 1
 "${COMPOSE[@]}" up -d stand-in embedding whisper proxy tika || exit 1
 for service in embedding whisper proxy tika; do
     wait_healthy "${service}" || exit 1
