@@ -207,6 +207,7 @@ case "$1" in
                 exit "${FAKE_PROBE_STATUS:-127}"
             fi
             case "${code}" in
+                *homes.Records*) echo "[[('u-json', 'text'), ('u-none', 'null'), ('u-null', 'text')], (False, None), ['u-json', True, False, False, False, {'oidc': {'sub': 'mallory'}}, True, {'oidc': {'sub': 'marc', 'idp_sub': 'h'}}], ['u-none', True, True, False, False, {'oidc': {'sub': 'mallory'}}, True, {'oidc': {'sub': 'marc', 'idp_sub': 'h'}}], ['u-null', True, False, True, False, {'oidc': {'sub': 'mallory'}}, True, {'oidc': {'sub': 'marc', 'idp_sub': 'h'}}]]" ;;
                 *DATA_DIR*) echo "/data 100 True" ;;
                 *getgroups*) echo "100 1000 500 1000" ;;
                 *AutoTokenizer*) echo "a warning of a library"; echo "True True True True" ;;

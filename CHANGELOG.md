@@ -1,3 +1,5 @@
+- 2026-12-21 **1.0.21**
+    - The runner contracts (`npm run test:stack`) answer the image check of 1.0.20 for the compare-and-set of the subjects in their stand-in for Docker as the real image does; with 1.0.20 three of their cases were red although the image passed that check
 - 2026-12-21 **1.0.20**
     - With the homes, an account made before the homes through OpenID Connect without `OAUTH_SUB_CLAIM`, which carries the claim `sub` of Authentik as its subject, signs in again: when the ID token of the sign-in carries that claim `sub`, the account keeps its id, chats and settings and takes the user name as its subject, so its files land in the home of that name; 1.0.17 to 1.0.19 refused this sign-in with 403
     - With the homes, every account keeps the claim `sub` of the identity provider beside its user name, an existing account at its next sign-in: a new person in Authentik who gets the user name of a deleted one gets no sign-in to the account, chats and files of the earlier person, and the log names the account and both subjects
