@@ -1,5 +1,10 @@
+- 2026-12-21 **1.0.20**
+    - With the homes, an account made before the homes through OpenID Connect without `OAUTH_SUB_CLAIM`, which carries the claim `sub` of Authentik as its subject, signs in again: when the ID token of the sign-in carries that claim `sub`, the account keeps its id, chats and settings and takes the user name as its subject, so its files land in the home of that name; 1.0.17 to 1.0.19 refused this sign-in with 403
+    - With the homes, every account keeps the claim `sub` of the identity provider beside its user name, an existing account at its next sign-in: a new person in Authentik who gets the user name of a deleted one gets no sign-in to the account, chats and files of the earlier person, and the log names the account and both subjects
+    - With the homes, the token exchange (`ENABLE_OAUTH_TOKEN_EXCHANGE=true`) signs in to an account only with the claim `sub` the account keeps, read from the user info of the identity provider, and refuses with 403 a token without that claim for an account that keeps one
+    - With the homes, a person whose user name in the identity provider changed gets a message that names the earlier and the new user name, in place of the message about the same e-mail address
 - 2026-12-19 **1.0.19**
-    - The tests build and pull again when a registry answers with a status 5xx, in the build of the image under test, the build of the frontend for the audit and the end-to-end tests, up to four attempts, 15, 30 and 45 seconds apart (`PULL_ATTEMPTS`, `PULL_RETRY_DELAY`); a 502 of Docker Hub for the image of Tika had stopped a release before any test ran
+    - The tests build and pull again when a registry answers with a status 5xx, in the build of the image under test, the build of the frontend for the audit, the end-to-end tests and the tests of the per-user homes, up to four attempts, 15, 30 and 45 seconds apart (`PULL_ATTEMPTS`, `PULL_RETRY_DELAY`); a 502 of Docker Hub for the image of Tika had stopped a release before any test ran
 - 2026-12-19 **1.0.18**
     - With the homes, the channel webhook of an administrator posts only into a channel he manages, as the webhook of a user does; Open WebUI 0.14.3 let it post into every channel, so a webhook an administrator created before the homes in the channel of another user now answers 401 and posts nothing
 - 2026-12-19 **1.0.17**

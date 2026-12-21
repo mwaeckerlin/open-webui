@@ -25,7 +25,8 @@ storage, `Guard` in front of the routes of the files, knowledge bases, notes,
 folders, channels, prompts, evaluations, calendars, chats and the identity of
 the users, which also refuses upstream's routes that delete or hand out what
 belongs to all users and the sign-in through LDAP, keeps the subject an
-account signed in with, and the functions of upstream that let an administrator
+account signed in with and the claim `sub` of the identity provider beside it,
+in a sign-in and in the token exchange, and the functions of upstream that let an administrator
 reach the content of others, the automations and calendars among them,
 wrapped so they treat him as a user of the role user. This module itself imports nothing of Open WebUI, so
 start.py and the tests load it without the backend.
@@ -2234,6 +2235,7 @@ def demoting_lookup(lookup):
             ADMINISTRATOR.set(account.id)
         return as_user(account)
     wrapper.open_webui_homes_demoted = True
+    wrapper.open_webui_homes_upstream = lookup
     return wrapper
 
 
@@ -2376,6 +2378,33 @@ async def evict_from_room(kind, resource_id):
 REBIND_REFUSED = (f"With {HOMES} an account that signed in through a provider keeps its subject there: the sign-in "
                   "of another person of the identity provider with the same e-mail address does not take it over. "
                   "Ask the administrator of the identity provider to give each person an address of his own.")
+NAME_REUSED = (f"With {HOMES} an account belongs to the person of the identity provider who signed in to it: "
+               "another person who now carries the same user name does not take it over. Ask the administrator "
+               "of the identity provider to give each person a user name of his own.")
+SUB_MISSING = (f"With {HOMES} Open WebUI signs in to an account only with the claim sub the identity provider gives "
+               "the person, and the identity provider sent none for this sign-in. Ask the administrator of the "
+               "identity provider to send the claim sub to Open WebUI.")
+CLAIM_CONTENDED = (f"With {HOMES} other sign-ins changed the subjects of this account while this one kept its claim "
+                   "sub; sign in again.")
+# the key beside the subject in user.oauth[PROVIDER] that keeps the claim `sub` of
+# the identity provider, which names the person whatever user name he carries
+IDP_SUBJECT = "idp_sub"
+# the claim `sub` of the sign-in that runs, under the key "sub": of the ID token in
+# upstream's OAuth callback, of the user info in upstream's token exchange, which
+# also sets "exchange"; None outside both
+CLAIMS = contextvars.ContextVar("open_webui_homes_claims", default=None)
+TOKEN_EXCHANGE = re.compile(r"/api/v1/auths/oauth/[^/]+/token/exchange")
+# the writes of the subjects of one account that another sign-in may come before,
+# after which the sign-in gives up instead of retrying for ever
+CLAIM_ATTEMPTS = 10
+
+
+def renamed(before, now):
+    """The refusal of the person who signed in to the account of the user name
+    before and now carries the user name now."""
+    return (f"With {HOMES} the home of an account follows the user name: this person of the identity provider "
+            f"signed in as {before} and signs in as {now} now, so Open WebUI does not move the account and its "
+            f"files to {now}. Ask the administrator of the identity provider to give back the user name {before}.")
 
 
 def subject_of(oauth, provider):
@@ -2384,29 +2413,263 @@ def subject_of(oauth, provider):
     return found.get("sub") if isinstance(found, dict) else None
 
 
+def claim_of(oauth):
+    """The claim `sub` of the identity provider kept with an account, or None."""
+    found = oauth.get(PROVIDER) if isinstance(oauth, dict) else None
+    kept = found.get(IDP_SUBJECT) if isinstance(found, dict) else None
+    return str(kept) if kept is not None else None
+
+
+def signing_in(function):
+    """Upstream's OAuthManager.handle_callback, with CLAIMS set for its sign-in."""
+
+    @functools.wraps(function)
+    async def wrapper(*args, **kwargs):
+        claims = CLAIMS.set({"sub": None})
+        try:
+            return await function(*args, **kwargs)
+        finally:
+            CLAIMS.reset(claims)
+    wrapper.open_webui_homes_demoted = True
+    return wrapper
+
+
+def with_claims(function):
+    """Upstream's OAuthManager._get_oidc_token, which keeps the claim `sub` of the
+    ID token Authlib verified in CLAIMS, both in a sign-in and in the
+    confirmation of a sign-in."""
+
+    @functools.wraps(function)
+    async def wrapper(*args, **kwargs):
+        token = await function(*args, **kwargs)
+        claims = CLAIMS.get()
+        if claims is not None:
+            identity = token.get("userinfo") if isinstance(token, dict) else None
+            sub = identity.get("sub") if isinstance(identity, dict) else None
+            claims["sub"] = str(sub) if sub not in (None, "") else None
+        return token
+    wrapper.open_webui_homes_demoted = True
+    return wrapper
+
+
+class ClaimingClient:
+    """The client of the identity provider in upstream's token exchange, which
+    keeps the claim `sub` of the user info the provider answers for the access
+    token in CLAIMS."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    async def userinfo(self, *args, **kwargs):
+        identity = await self.client.userinfo(*args, **kwargs)
+        sub = identity.get("sub") if isinstance(identity, dict) else None
+        claims = CLAIMS.get()
+        if claims is not None:
+            claims["sub"] = str(sub) if sub not in (None, "") else None
+        return identity
+
+
+def exchanging(function):
+    """Upstream's OAuthManager.get_client, which in the token exchange answers the
+    client as a ClaimingClient."""
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        client = function(*args, **kwargs)
+        claims = CLAIMS.get()
+        return ClaimingClient(client) if client is not None and claims and claims.get("exchange") else client
+    wrapper.open_webui_homes_demoted = True
+    return wrapper
+
+
+def claimed():
+    """Whether a sign-in runs, upstream's OAuth callback or its token exchange, and
+    the claim `sub` the identity provider gave it or None."""
+    claims = CLAIMS.get()
+    return claims is not None, (claims or {}).get("sub")
+
+
+def refuse(detail, sub, claim, id, subject, kept):
+    """The answer 403 with detail to the sign-in of the subject sub with the claim
+    `sub` claim, logged with the account id, its subject and the claim it keeps."""
+    log.warning("the sign-in of the subject %s of %s with the claim sub %s does not take over the account %s of the "
+                "subject %s, which keeps the claim sub %s", sub, PROVIDER, claim, id, subject, kept)
+    from fastapi import HTTPException
+    raise HTTPException(403, detail=detail)
+
+
+class Records:
+    """The column oauth of the accounts in upstream's table user, read as the text
+    the database holds and replaced only while it still holds that text, so of two
+    sign-ins that read the same account only the first writes. Each read and write
+    runs in a session of its own, so no record a session of upstream holds is
+    written behind its back."""
+
+    async def read(self, id):
+        """Whether the account exists, and the text of its column oauth or None."""
+        from sqlalchemy import Text, cast, select
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.users import User
+        async with get_async_db_context() as session:
+            row = (await session.execute(select(User.id, cast(User.oauth, Text)).where(User.id == id))).first()
+        return row is not None, row[1] if row is not None else None
+
+    async def replace(self, id, text, oauth):
+        """oauth written over the record that still holds text; False when another write came first."""
+        from sqlalchemy import Text, cast, update
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.users import User
+        held = User.oauth.is_(None) if text is None else cast(User.oauth, Text) == text
+        async with get_async_db_context() as session:
+            result = await session.execute(update(User).where(User.id == id, held).values(oauth=oauth)
+                                           .execution_options(synchronize_session=False))
+            await session.commit()
+        return result.rowcount == 1
+
+
+def same_subject(one, other):
+    """Whether two subjects are the same, a number and its text alike, None only for None."""
+    return one is None and other is None or one is not None and other is not None and str(one) == str(other)
+
+
+def contended():
+    """The answer 409 to a sign-in whose account other writes changed meanwhile."""
+    from fastapi import HTTPException
+    raise HTTPException(409, detail=CLAIM_CONTENDED)
+
+
+async def bind(id, claim, sub=None, subject=None):
+    """The claim `sub` of the sign-in kept beside the subject of PROVIDER of the
+    account, and the subject set to sub when given, in one write that happens only
+    while the record still holds what was read: an account that keeps another
+    claim, also one that another sign-in kept meanwhile, is refused with
+    NAME_REUSED, and a subject sub replaces only the subject the caller read,
+    which another write may have changed meanwhile. False for an account that does
+    not exist."""
+    records = Records()
+    for _ in range(CLAIM_ATTEMPTS):
+        found, text = await records.read(id)
+        if not found:
+            return False
+        stored = json.loads(text) if text else None
+        oauth = dict(stored) if isinstance(stored, dict) else {}
+        entry = dict(oauth[PROVIDER]) if isinstance(oauth.get(PROVIDER), dict) else {}
+        kept, now = entry.get(IDP_SUBJECT), entry.get("sub")
+        if kept is not None and str(kept) != claim:
+            refuse(NAME_REUSED, now if sub is None else sub, claim, id, now, kept)
+        if kept is not None and (sub is None or same_subject(now, sub)):
+            return True
+        if sub is not None and not same_subject(now, subject):
+            log.warning("the sign-in of the subject %s of %s with the claim sub %s does not bind the account %s: "
+                        "its subject changed from %s to %s meanwhile", sub, PROVIDER, claim, id, subject, now)
+            contended()
+        if sub is not None:
+            entry["sub"] = str(sub)
+        entry[IDP_SUBJECT] = claim
+        oauth[PROVIDER] = entry
+        if await records.replace(id, text, oauth):
+            return True
+    log.warning("the sign-in with the claim sub %s did not keep it with the account %s: %d other writes came first",
+                claim, id, CLAIM_ATTEMPTS)
+    contended()
+
+
 def keeping_subjects(function, users):
     """Upstream's Users.update_user_oauth_by_id, which refuses with the answer 403
     to bind an account that carries another subject of the provider to a new
-    one: OAUTH_MERGE_ACCOUNTS_BY_EMAIL adopts only an account without one.
-    An account with a subject of PROVIDER, whose home it names, is bound to no
-    other provider, such as Google, Microsoft or SAML. Upstream signs in the
-    account it found when the update returns nothing, so the refusal is an
-    exception. A subject stored as a number and the same as text is no other
-    subject."""
+    one: OAUTH_MERGE_ACCOUNTS_BY_EMAIL adopts only an account without one. In a
+    sign-in, an account whose subject of PROVIDER is the claim `sub` the identity
+    provider gave it, as an account made without OAUTH_SUB_CLAIM carries it,
+    takes the new subject; the account keeps the claim `sub` of the sign-in that
+    binds it, written with the subject by bind, and refuses a sign-in with
+    another claim or none. The person whose claim it keeps under another user
+    name gets a refusal that names both. An account with a subject of PROVIDER,
+    whose home it names, is bound to no other provider, such as Google,
+    Microsoft or SAML. Upstream signs in the account it found when the update
+    returns nothing, so the refusal is an exception. A subject stored as a
+    number and the same as text is no other subject. The account is read with
+    upstream's Users.get_user_by_id, which the guard wraps to see an
+    administrator as a user of the role user, so a bound administrator signs in
+    with the role admin."""
 
     @functools.wraps(function)
     async def wrapper(id, provider, sub, *args, **kwargs):
         db = {"db": kwargs["db"]} if "db" in kwargs else {}
-        account = await users.get_user_by_id(id, **db)
+        lookup = getattr(users.get_user_by_id, "open_webui_homes_upstream", users.get_user_by_id)
+        account = await lookup(id, **db)
         oauth = getattr(account, "oauth", None)
         existing = subject_of(oauth, provider)
         bound = provider != PROVIDER and subject_of(oauth, PROVIDER) is not None
-        if bound or existing is not None and str(existing) != str(sub):
-            log.warning("the sign-in of the subject %s of %s does not take over the account %s of the subject %s",
-                        sub, provider, id, subject_of(oauth, PROVIDER) if bound else existing)
-            from fastapi import HTTPException
-            raise HTTPException(403, detail=REBIND_REFUSED)
-        return await function(id, provider, sub, *args, **kwargs)
+        signing, claim = claimed()
+        ours = signing and provider == PROVIDER
+        kept = claim_of(oauth) if provider == PROVIDER else None
+        other = existing is not None and str(existing) != str(sub)
+        proven = ours and existing is not None and claim is not None and claim == str(existing)
+        subject = subject_of(oauth, PROVIDER) if bound else existing
+        if bound:
+            refuse(REBIND_REFUSED, sub, claim, id, subject, kept)
+        if ours and kept is not None and claim is None:
+            refuse(SUB_MISSING, sub, claim, id, subject, kept)
+        if ours and kept is not None and kept != claim:
+            refuse(REBIND_REFUSED, sub, claim, id, subject, kept)
+        if other and not proven:
+            refuse(renamed(existing, sub) if ours and kept is not None else REBIND_REFUSED, sub, claim, id, subject,
+                   kept)
+        if not ours or claim is None or kept is not None and not other:
+            return await function(id, provider, sub, *args, **kwargs)
+        if other:
+            log.info("the account %s of the subject %s of %s takes the subject %s: the claim sub of its sign-in is "
+                     "its subject", id, existing, provider, sub)
+        if not await bind(id, claim, sub, existing):
+            return None
+        return await lookup(id)
+    wrapper.open_webui_homes_demoted = True
+    return wrapper
+
+
+def keeping_claims(function):
+    """Upstream's Users.get_user_by_oauth_sub, which in a sign-in refuses with the
+    answer 403 the account of a subject of PROVIDER that keeps another claim
+    `sub` than the one the identity provider gave the sign-in, or keeps one and
+    the sign-in has none, so a new person of the identity provider who gets the
+    user name of a deleted one does not take over his account; an account that
+    keeps none keeps the claim of the sign-in, written by bind. Every other
+    lookup stays upstream's."""
+
+    @functools.wraps(function)
+    async def wrapper(provider, sub, *args, **kwargs):
+        account = await function(provider, sub, *args, **kwargs)
+        signing, claim = claimed()
+        if account is None or not signing or provider != PROVIDER:
+            return account
+        kept = claim_of(getattr(account, "oauth", None))
+        if kept is None:
+            if claim is not None:
+                await bind(account.id, claim)
+            return account
+        if claim is None:
+            refuse(SUB_MISSING, sub, claim, account.id, sub, kept)
+        if kept != claim:
+            refuse(NAME_REUSED, sub, claim, account.id, sub, kept)
+        return account
+    wrapper.open_webui_homes_demoted = True
+    return wrapper
+
+
+def creating_with_claim(function):
+    """Upstream's Auths.insert_new_auth, which in upstream's OAuth callback stores
+    the claim `sub` of the sign-in beside the subject of PROVIDER of the new account."""
+
+    @functools.wraps(function)
+    async def wrapper(*args, **kwargs):
+        signing, claim = claimed()
+        oauth = kwargs.get("oauth")
+        if signing and claim is not None and isinstance(oauth, dict) and isinstance(oauth.get(PROVIDER), dict):
+            kwargs["oauth"] = {**oauth, PROVIDER: {**oauth[PROVIDER], IDP_SUBJECT: claim}}
+        return await function(*args, **kwargs)
     wrapper.open_webui_homes_demoted = True
     return wrapper
 
@@ -2482,6 +2745,9 @@ class Guard:
         reindexing = REINDEX.set(self.reindex(scope))
         holding = Handed()
         handed = HANDED.set(holding)
+        # upstream's token exchange is a sign-in with the claim `sub` of its user info
+        exchange = scope.get("method") == "POST" and TOKEN_EXCHANGE.fullmatch(scope.get("path", ""))
+        claims = CLAIMS.set({"sub": None, "exchange": True}) if exchange else None
         try:
             return await self.guarded(scope, receive, send)
         except TooLarge:
@@ -2494,6 +2760,8 @@ class Guard:
             # request holds no file; the copy runs afterwards, and closing a
             # file copies as well
             released = holding.release()
+            if claims is not None:
+                CLAIMS.reset(claims)
             HANDED.reset(handed)
             REINDEX.reset(reindexing)
             for opened, entry in released:
@@ -3262,7 +3530,7 @@ GUARDED_MODULES = ("open_webui.routers.files", "open_webui.routers.knowledge", "
                    "open_webui.utils.artifacts", "open_webui.utils.access_control.artifacts",
                    "open_webui.models.chats", "open_webui.models.feedbacks", "open_webui.models.chat_messages",
                    "open_webui.events", "open_webui.models.teams", "open_webui.routers.pipelines",
-                   "open_webui.routers.channels", LOCAL_HOST,
+                   "open_webui.routers.channels", "open_webui.models.auths", "open_webui.utils.oauth", LOCAL_HOST,
                    *sorted({module for module, *_ in PROMOTED + PERMISSIONS + MODELS_WITHOUT_RECORD + BACKGROUND}))
 # the functions of upstream's artifacts the guard wraps, and the records they read
 ARTIFACT_NAMES = ("apply_operations", "set_artifact_preview", "get_artifact_page", "Artifacts")
@@ -3279,7 +3547,9 @@ def guard(app, upstream, modules):
     events of the Socket.IO server and the runs in the background, which treat
     him as a user where the content is not his, also where they read his
     account again; the binding of an account to the subject of a provider,
-    which keeps a subject once stored; the files of an artifact in the home of
+    which keeps a subject once stored unless the claim `sub` of the sign-in is
+    that subject, and keeps the claim `sub` of the sign-in with the account,
+    which a later sign-in under the same subject must carry; the files of an artifact in the home of
     its owner and its page for those with access; the recordings of the
     transcription route and the speech of the speech route in the home of the
     account; the Open Terminal instances of other users, which nobody reaches
@@ -3360,9 +3630,40 @@ def guard(app, upstream, modules):
         raise SystemExit("start: open_webui.utils.auth.get_verified_user_by_token takes no via_cookie; the guard "
                          "would not resolve the account of a request as upstream does")
     users = required(modules, "open_webui.models.users", "Users").Users
+    auths = getattr(modules.get("open_webui.models.auths"), "Auths", None)
+    manager = getattr(modules.get("open_webui.utils.oauth"), "OAuthManager", None)
     if not all(callable(getattr(users, name, None)) for name in ("update_user_oauth_by_id", "get_user_by_id")):
         raise SystemExit("start: open_webui.models.users.Users has no update_user_oauth_by_id or get_user_by_id; "
                          "a sign-in could take over the account of another user")
+    missing = [f"{label}.{name}" for label, owner, name in (
+        ("open_webui.models.users.Users", users, "get_user_by_oauth_sub"),
+        ("open_webui.models.auths.Auths", auths, "insert_new_auth"),
+        ("open_webui.utils.oauth.OAuthManager", manager, "handle_callback"),
+        ("open_webui.utils.oauth.OAuthManager", manager, "_get_oidc_token"))
+        if not inspect.iscoroutinefunction(getattr(owner, name, None))]
+    if missing:
+        raise SystemExit(f"start: Open WebUI has no coroutine {', '.join(missing)}; a sign-in could take over the "
+                         "account of another user")
+    get_client = getattr(manager, "get_client", None)
+    if not callable(get_client) or inspect.iscoroutinefunction(get_client):
+        raise SystemExit("start: open_webui.utils.oauth.OAuthManager.get_client is no function that answers the "
+                         "client; a token exchange could take over the account of another user")
+    # Guard knows the token exchange by TOKEN_EXCHANGE alone, so every route of
+    # upstream's function must have that path, and one at least must exist
+    exchange = getattr(modules.get("open_webui.routers.auths"), "token_exchange", None)
+    serving = [route for route in routes_of(app) if exchange is not None and exchange in (
+        getattr(route, "endpoint", None), getattr(getattr(route, "dependant", None), "call", None))]
+    elsewhere = sorted({f"{method} {route.path}" for route in serving
+                        for method in getattr(route, "methods", None) or ("every method",)
+                        if method != "HEAD" and (method != "POST" or not TOKEN_EXCHANGE.fullmatch(str(route.path)))})
+    if elsewhere:
+        raise SystemExit(f"start: the application serves open_webui.routers.auths.token_exchange at "
+                         f"{', '.join(elsewhere)}, where the homes do not check the claim sub of a token exchange; a "
+                         "new person with the user name of a deleted one could take over his account there")
+    if not any("POST" in (getattr(route, "methods", None) or ()) for route in serving):
+        raise SystemExit("start: the application has no route POST /api/v1/auths/oauth/{provider}/token/exchange of "
+                         "open_webui.routers.auths.token_exchange; the homes would not check the claim sub of a token "
+                         "exchange, and a new person with the user name of a deleted one could take over his account")
     if not inspect.iscoroutinefunction(users.get_user_by_id):
         raise SystemExit("start: open_webui.models.users.Users.get_user_by_id is no coroutine; a tool, an event or "
                          "a run in the background would read an administrator again with the role admin")
@@ -3375,6 +3676,14 @@ def guard(app, upstream, modules):
     replace_everywhere(modules, replacements)
     knowledge.delete_file_resource = keep_files_of_others(knowledge.delete_file_resource)
     users.update_user_oauth_by_id = keeping_subjects(users.update_user_oauth_by_id, users)
+    if not getattr(users.get_user_by_oauth_sub, "open_webui_homes_demoted", False):
+        users.get_user_by_oauth_sub = keeping_claims(users.get_user_by_oauth_sub)
+    if not getattr(auths.insert_new_auth, "open_webui_homes_demoted", False):
+        auths.insert_new_auth = creating_with_claim(auths.insert_new_auth)
+    for name, wrapping in (("handle_callback", signing_in), ("_get_oidc_token", with_claims),
+                           ("get_client", exchanging)):
+        if not getattr(getattr(manager, name), "open_webui_homes_demoted", False):
+            setattr(manager, name, wrapping(getattr(manager, name)))
     if not getattr(users.get_user_by_id, "open_webui_homes_demoted", False):
         users.get_user_by_id = demoting_lookup(users.get_user_by_id)
     audio.CACHE_DIR = Recordings(homes)

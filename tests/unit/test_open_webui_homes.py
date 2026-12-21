@@ -4,6 +4,7 @@ storage of Open WebUI replaced before the application imports it, and the
 guard of the routes that reach the files of other users."""
 import asyncio
 import collections
+import copy
 import errno
 import importlib.util
 import inspect
@@ -26,6 +27,9 @@ spec.loader.exec_module(homes)
 
 ALICE_FILE = "0f8fad5b-d9cb-469f-a165-70867728950e_harbour.md"
 BOB_FILE = "7c9e6679-7425-40de-944b-e07fc1f90ae7_river.md"
+# the claim `sub` of Authentik in its default form, the hashed user id
+HASHED = "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a"
+OTHER_HASHED = "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d"
 # the fields of upstream's user and file models the guard reads
 Account = collections.namedtuple("Account", "id role")
 File = collections.namedtuple("File", "id user_id")
@@ -39,6 +43,35 @@ class Model:
 
     def model_copy(self, update):
         return Model(**{"id": self.id, "role": self.role, "email": self.email, **update})
+
+
+class Records:
+    """The column oauth of upstream's table user as homes.Records reads and
+    replaces it, as text, written only while it still holds the text read; each
+    function of interleave runs before one replace, as the write of another
+    sign-in that comes between the read and the write. writes holds the account
+    of each write."""
+
+    def __init__(self, accounts):
+        self.accounts, self.writes, self.interleave = accounts, [], []
+
+    @staticmethod
+    def text(account):
+        return None if account.oauth is None else json.dumps(account.oauth, sort_keys=True)
+
+    async def read(self, id):
+        account = self.accounts.get(id)
+        return (False, None) if account is None else (True, self.text(account))
+
+    async def replace(self, id, text, oauth):
+        if self.interleave:
+            self.interleave.pop(0)()
+        account = self.accounts[id]
+        if self.text(account) != text:
+            return False
+        account.oauth = oauth
+        self.writes.append(id)
+        return True
 
 
 def function_with(parameter, synchronous=False):
@@ -1271,8 +1304,8 @@ class Backend(Store):
         self.addCleanup(backend.cleanup)
         base = self.backend = pathlib.Path(backend.name)
         for directory in ("open_webui", "open_webui/storage", "open_webui/utils", "open_webui/utils/access_control",
-                          "open_webui/models", "open_webui/routers", "open_webui/retrieval", "starlette", "fastapi",
-                          "fastapi/security"):
+                          "open_webui/models", "open_webui/routers", "open_webui/retrieval",
+                          "starlette", "fastapi", "fastapi/security"):
             (base / directory).mkdir(parents=True)
             (base / directory / "__init__.py").write_text("")
         (base / "open_webui" / "constants.py").write_text(
@@ -1470,7 +1503,7 @@ class Backend(Store):
         dependencies, the Socket.IO server and the notes with what the guard
         wraps there, and every module with a function the homes wrap."""
         modules = {name: type(sys)(name) for name in {module for module, _, _ in homes.DEMOTED}
-                   | set(homes.GUARDED_MODULES)}
+                   | set(homes.GUARDED_MODULES) | {"open_webui.models.auths", "open_webui.utils.oauth"}}
         modules["open_webui.routers.files"].Storage = storage
 
         async def delete_file_resource(file, db):
@@ -1652,16 +1685,65 @@ class Backend(Store):
         async def get_user_by_id(id, db=None):
             return accounts.get(id)
 
+        # upstream keeps every other key of the provider beside the subject (models/users.py)
         async def update_user_oauth_by_id(id, provider, sub, db=None):
-            accounts[id].oauth = {**(accounts[id].oauth or {}), provider: {"sub": str(sub)}}
+            oauth = dict(accounts[id].oauth or {})
+            oauth[provider] = {**(oauth.get(provider) or {}), "sub": str(sub)}
+            accounts[id].oauth = oauth
             return accounts[id]
+
+        async def get_user_by_oauth_sub(provider, sub, db=None):
+            return next((account for account in accounts.values()
+                         if str(homes.subject_of(account.oauth, provider)) == str(sub)), None)
         modules["open_webui.models.users"].Users = types.SimpleNamespace(
-            accounts=accounts, get_user_by_id=get_user_by_id, update_user_oauth_by_id=update_user_oauth_by_id)
+            accounts=accounts, get_user_by_id=get_user_by_id, update_user_oauth_by_id=update_user_oauth_by_id,
+            get_user_by_oauth_sub=get_user_by_oauth_sub)
+
+        # upstream's Auths, which inserts a new account with the subjects of its sign-in
+        async def insert_new_auth(email, password, name, profile_image_url="/user.png", role="pending", oauth=None,
+                                  db=None):
+            accounts[f"u-{name}"] = types.SimpleNamespace(id=f"u-{name}", email=email, oauth=oauth)
+            return accounts[f"u-{name}"]
+        modules["open_webui.models.auths"].Auths = types.SimpleNamespace(insert_new_auth=insert_new_auth)
+
+        # upstream's OAuthManager: the callback takes the token of the identity
+        # provider, whose ID token carries the claims of the request, and then
+        # runs the step of the request, as upstream looks up, binds or creates
+        # the account; the client of a provider answers the user info of an
+        # access token with the claims in userinfo
+        class Client:
+            def __init__(self, claims):
+                self.claims, self.name = claims, "oidc-client"
+
+            async def userinfo(self, token=None):
+                return self.claims
+
+        class OAuthManager:
+            userinfo = None
+
+            async def _get_oidc_token(self, request, provider):
+                return {"userinfo": request["claims"]} if request["claims"] is not None else {}
+
+            async def handle_callback(self, request, provider, response, db=None):
+                await self._get_oidc_token(request, provider)
+                return await request["step"]()
+
+            def get_client(self, provider_name):
+                return Client(self.userinfo)
+        modules["open_webui.utils.oauth"].OAuthManager = OAuthManager
+
+        # upstream's token exchange, which the router of routers/auths.py serves at
+        # POST /api/v1/auths/oauth/{provider}/token/exchange
+        async def token_exchange(request, response, provider, form_data, db=None):
+            return provider
+        modules.setdefault("open_webui.routers.auths", type(sys)("open_webui.routers.auths"))
+        modules["open_webui.routers.auths"].token_exchange = token_exchange
         return modules
 
     def app(self, modules, *paths):
         """An application of FastAPI with the routes of paths, each resolving the account
-        through get_verified_user of modules, and the middleware of upstream."""
+        through get_verified_user of modules, the route of upstream's token exchange
+        last, and the middleware of upstream."""
         dependency = modules["open_webui.utils.auth"].get_verified_user
         routes = [types.SimpleNamespace(path=path, dependant=types.SimpleNamespace(dependencies=[
             types.SimpleNamespace(call=object(), dependencies=[types.SimpleNamespace(call=dependency,
@@ -1669,6 +1751,10 @@ class Backend(Store):
                   for path in paths or ("/api/v1/notes/{id}", "/api/v1/folders/", "/api/v1/channels/{id}",
                                         "/api/v1/prompts/id/{prompt_id}", "/api/v1/evaluations/feedback/{id}",
                                         "/api/v1/calendars/{calendar_id}", "/api/v1/models/model")]
+        exchange = modules["open_webui.routers.auths"].token_exchange
+        routes.append(types.SimpleNamespace(path="/api/v1/auths/oauth/{provider}/token/exchange", methods={"POST"},
+                                            endpoint=exchange,
+                                            dependant=types.SimpleNamespace(call=exchange, dependencies=[])))
         return type("App", (), {"user_middleware": [], "dependency_overrides": {}, "routes": routes})()
 
     def test_every_function_that_gives_an_administrator_the_files_of_others_is_wrapped(self):
@@ -1785,12 +1871,388 @@ class Backend(Store):
             self.assertEqual(asyncio.run(users.update_user_oauth_by_id("u-grace", "google", "g1")).oauth,
                              {"google": {"sub": "g1"}})
 
+    def signed_in(self, manager, claims, step):
+        """The step of upstream's OAuth callback whose ID token carries claims, None for a token without one."""
+        return asyncio.run(manager.handle_callback({"claims": claims, "step": step}, "oidc", None))
+
+    def guarded_sign_in(self):
+        """Upstream's accounts and OAuth callback, as the guard installs them;
+        self.records holds the column oauth of the accounts."""
+        modules = self.modules(self.provider)
+        homes.guard(self.app(modules), object(), modules)
+        users = modules["open_webui.models.users"].Users
+        self.records = Records(users.accounts)
+        patcher = mock.patch.object(homes, "Records", lambda: self.records, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return users, modules["open_webui.models.auths"].Auths, modules["open_webui.utils.oauth"].OAuthManager()
+
+    def exchanged(self, manager, userinfo, step, method="POST", path="/api/v1/auths/oauth/oidc/token/exchange"):
+        """What step answers in upstream's token exchange behind the guard, after
+        the client of the provider fetched the user info of the access token,
+        whose claims are userinfo."""
+        manager.userinfo = userinfo
+        outcome = []
+
+        async def application(scope, receive, send):
+            await manager.get_client("oidc").userinfo(token={"access_token": "token", "token_type": "Bearer"})
+            outcome.append(await step())
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            pass
+        scope = {"type": "http", "method": method, "path": path, "state": types.SimpleNamespace(),
+                 "query_string": b"", "headers": []}
+        asyncio.run(homes.Guard(application)(scope, receive, send))
+        return outcome[0]
+
+    def test_a_sign_in_whose_claim_sub_is_the_subject_of_the_account_takes_the_user_name(self):
+        """The account made before the homes carries the claim `sub` of the identity
+        provider as its subject; the merge by e-mail binds it to the user name when
+        the ID token of that sign-in carries that claim `sub`."""
+        users, _, manager = self.guarded_sign_in()
+        users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", oauth={"oidc": {"sub": HASHED}})
+        with self.assertLogs("open_webui_homes", "INFO") as logged:
+            account = self.signed_in(manager, {"sub": HASHED, "preferred_username": "marc"},
+                                     lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marc", db=None))
+        self.assertEqual(account.oauth, {"oidc": {"sub": "marc", "idp_sub": HASHED}})
+        self.assertIs(users.accounts["u-marc"], account)
+        # the subject and the claim in one write
+        self.assertEqual(self.records.writes, ["u-marc"])
+        self.assertTrue(any("u-marc" in line and HASHED in line and "marc" in line for line in logged.output),
+                        logged.output)
+        # the next sign-in finds it by the user name and keeps it as it is
+        self.assertIs(self.signed_in(manager, {"sub": HASHED}, lambda: users.get_user_by_oauth_sub("oidc", "marc")),
+                      account)
+        self.assertEqual(account.oauth, {"oidc": {"sub": "marc", "idp_sub": HASHED}})
+
+    def test_a_sign_in_without_the_claim_sub_of_the_account_keeps_its_subject(self):
+        users, _, manager = self.guarded_sign_in()
+        stored = {"oidc": {"sub": HASHED}}
+        users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", oauth=copy.deepcopy(stored))
+        for claims in ({"sub": OTHER_HASHED}, {"preferred_username": "marc"}, None):
+            with self.subTest(claims=claims), self.assertLogs("open_webui_homes", "WARNING") as logged:
+                with self.assertRaises(Exception) as refusal:
+                    self.signed_in(manager, claims, lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marc"))
+                self.assertEqual((refusal.exception.status_code, refusal.exception.detail),
+                                 (403, homes.REBIND_REFUSED))
+                self.assertTrue(any("u-marc" in line and HASHED in line and "marc" in line
+                                    for line in logged.output), logged.output)
+                self.assertEqual(users.accounts["u-marc"].oauth, stored)
+        # outside a sign-in no claim proves the subject
+        with self.assertLogs("open_webui_homes", "WARNING"), self.assertRaises(Exception) as refusal:
+            asyncio.run(users.update_user_oauth_by_id("u-marc", "oidc", "marc"))
+        self.assertEqual(refusal.exception.status_code, 403)
+        self.assertEqual(users.accounts["u-marc"].oauth, stored)
+
+    def test_the_account_of_a_user_name_refuses_a_sign_in_with_another_claim_sub(self):
+        """A new person of the identity provider who gets the user name of a deleted
+        one gets no sign-in to the account of that name."""
+        users, _, manager = self.guarded_sign_in()
+        stored = {"oidc": {"sub": "heidi", "idp_sub": HASHED}}
+        users.accounts["u-heidi"] = types.SimpleNamespace(id="u-heidi", oauth=copy.deepcopy(stored))
+        for claims, detail in (({"sub": OTHER_HASHED}, "NAME_REUSED"), ({}, "SUB_MISSING"), (None, "SUB_MISSING")):
+            with self.subTest(claims=claims), self.assertLogs("open_webui_homes", "WARNING") as logged:
+                with self.assertRaises(Exception) as refusal:
+                    self.signed_in(manager, claims, lambda: users.get_user_by_oauth_sub("oidc", "heidi", db=None))
+                self.assertEqual((refusal.exception.status_code, refusal.exception.detail),
+                                 (403, getattr(homes, detail)))
+                self.assertTrue(any("u-heidi" in line and HASHED in line and "heidi" in line
+                                    for line in logged.output), logged.output)
+                self.assertEqual(users.accounts["u-heidi"].oauth, stored)
+        self.assertIs(self.signed_in(manager, {"sub": HASHED}, lambda: users.get_user_by_oauth_sub("oidc", "heidi")),
+                      users.accounts["u-heidi"])
+        # a lookup outside the callback, such as the back-channel logout, and another provider stay upstream's
+        self.assertIs(asyncio.run(users.get_user_by_oauth_sub("oidc", "heidi")), users.accounts["u-heidi"])
+        self.assertIsNone(self.signed_in(manager, {"sub": OTHER_HASHED},
+                                         lambda: users.get_user_by_oauth_sub("google", "heidi")))
+        self.assertEqual(users.accounts["u-heidi"].oauth, stored)
+
+    def test_the_migrated_account_signs_in_by_its_claim_sub_and_refuses_another(self):
+        """The account as the migration leaves it, stored in that form: the sign-in
+        whose claim `sub` is the one it keeps reaches it and changes nothing, a
+        sign-in with another claim `sub` is refused."""
+        users, _, manager = self.guarded_sign_in()
+        stored = {"oidc": {"sub": "marc", "idp_sub": HASHED}}
+        users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", oauth=copy.deepcopy(stored))
+        claims = {"sub": HASHED, "preferred_username": "marc"}
+        self.assertIs(self.signed_in(manager, claims, lambda: users.get_user_by_oauth_sub("oidc", "marc", db=None)),
+                      users.accounts["u-marc"])
+        # upstream's repair of the subject after the lookup binds it to the same subject
+        self.assertIs(self.signed_in(manager, claims, lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marc")),
+                      users.accounts["u-marc"])
+        self.assertEqual(users.accounts["u-marc"].oauth, stored)
+        self.assertEqual(self.records.writes, [])
+        with self.assertLogs("open_webui_homes", "WARNING") as logged, self.assertRaises(Exception) as refusal:
+            self.signed_in(manager, {"sub": OTHER_HASHED, "preferred_username": "marc"},
+                           lambda: users.get_user_by_oauth_sub("oidc", "marc", db=None))
+        self.assertEqual((refusal.exception.status_code, refusal.exception.detail), (403, homes.NAME_REUSED))
+        self.assertTrue(any("u-marc" in line and HASHED in line and OTHER_HASHED in line for line in logged.output),
+                        logged.output)
+        self.assertEqual(users.accounts["u-marc"].oauth, stored)
+
+    def test_an_account_without_the_claim_sub_keeps_the_one_of_its_next_sign_in(self):
+        """The homes before 1.0.20 stored the subject alone; the next sign-in that
+        finds the account by it keeps its claim `sub` beside it, and one through
+        the merge by e-mail as well."""
+        users, _, manager = self.guarded_sign_in()
+        users.accounts["u-heidi"] = types.SimpleNamespace(id="u-heidi", oauth={"oidc": {"sub": "heidi"},
+                                                                               "google": {"sub": "g1"}})
+        users.accounts["u-frank"] = types.SimpleNamespace(id="u-frank", oauth=None)
+        self.assertIs(self.signed_in(manager, {"sub": HASHED}, lambda: users.get_user_by_oauth_sub("oidc", "heidi")),
+                      users.accounts["u-heidi"])
+        self.assertEqual(users.accounts["u-heidi"].oauth, {"oidc": {"sub": "heidi", "idp_sub": HASHED},
+                                                           "google": {"sub": "g1"}})
+        self.assertEqual(self.records.writes, ["u-heidi"])
+        # the account of the trusted header, adopted by the merge by e-mail
+        self.assertEqual(self.signed_in(manager, {"sub": OTHER_HASHED},
+                                        lambda: users.update_user_oauth_by_id("u-frank", "oidc", "frank")).oauth,
+                         {"oidc": {"sub": "frank", "idp_sub": OTHER_HASHED}})
+        # outside the callback nothing is kept
+        users.accounts["u-dave"] = types.SimpleNamespace(id="u-dave", oauth={"oidc": {"sub": "dave"}})
+        asyncio.run(users.get_user_by_oauth_sub("oidc", "dave"))
+        self.assertEqual(users.accounts["u-dave"].oauth, {"oidc": {"sub": "dave"}})
+
+    def test_a_new_account_keeps_the_claim_sub_of_its_sign_in(self):
+        users, auths, manager = self.guarded_sign_in()
+        account = self.signed_in(manager, {"sub": HASHED}, lambda: auths.insert_new_auth(
+            email="ivan@e2e.test", password="x", name="ivan", role="user", oauth={"oidc": {"sub": "ivan"}}, db=None))
+        self.assertEqual(account.oauth, {"oidc": {"sub": "ivan", "idp_sub": HASHED}})
+        # an account another way creates keeps upstream's subjects
+        for claims, oauth in (({"sub": HASHED}, None), ({"sub": HASHED}, {"google": {"sub": "g1"}}), ({}, None)):
+            with self.subTest(claims=claims, oauth=oauth):
+                created = self.signed_in(manager, claims, lambda: auths.insert_new_auth(
+                    email="judy@e2e.test", password="x", name="judy", oauth=copy.deepcopy(oauth)))
+                self.assertEqual(created.oauth, oauth)
+        created = asyncio.run(auths.insert_new_auth(email="kim@e2e.test", password="x", name="kim",
+                                                    oauth={"oidc": {"sub": "kim"}}))
+        self.assertEqual(created.oauth, {"oidc": {"sub": "kim"}})
+
+    def test_a_person_under_another_user_name_gets_a_refusal_that_names_both(self):
+        """The person whose claim `sub` the account keeps signs in under another user
+        name with the same e-mail address: the home follows the user name, so the
+        account stays, and the refusal names the user name before and now."""
+        users, _, manager = self.guarded_sign_in()
+        stored = {"oidc": {"sub": "marc", "idp_sub": HASHED}}
+        users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", oauth=copy.deepcopy(stored))
+        with self.assertLogs("open_webui_homes", "WARNING") as logged, self.assertRaises(Exception) as refusal:
+            self.signed_in(manager, {"sub": HASHED, "preferred_username": "marcus"},
+                           lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marcus", db=None))
+        self.assertNotEqual(refusal.exception.detail, homes.REBIND_REFUSED)
+        self.assertIn("signed in as marc and signs in as marcus now", refusal.exception.detail)
+        self.assertEqual((refusal.exception.status_code, refusal.exception.detail),
+                         (403, homes.renamed("marc", "marcus")))
+        self.assertTrue(any("u-marc" in line and HASHED in line and "marcus" in line for line in logged.output),
+                        logged.output)
+        self.assertEqual((users.accounts["u-marc"].oauth, self.records.writes), (stored, []))
+
+    def test_of_two_sign_ins_with_different_claims_only_the_first_binds_the_account(self):
+        """Two sign-ins read the account without a claim `sub`; the other one writes
+        its claim between the read and the write of this one, which is refused and
+        writes nothing. A write of anything else in between is kept, and the sign-in
+        writes its claim on the record it reads again."""
+        users, _, manager = self.guarded_sign_in()
+        account = users.accounts["u-ann"] = types.SimpleNamespace(id="u-ann", oauth={"oidc": {"sub": "ann"}})
+        first = {"oidc": {"sub": "ann", "idp_sub": OTHER_HASHED}}
+        self.records.interleave = [lambda: setattr(account, "oauth", copy.deepcopy(first))]
+        with self.assertLogs("open_webui_homes", "WARNING") as logged, self.assertRaises(Exception) as refusal:
+            self.signed_in(manager, {"sub": HASHED}, lambda: users.get_user_by_oauth_sub("oidc", "ann", db=None))
+        self.assertEqual((refusal.exception.status_code, refusal.exception.detail), (403, homes.NAME_REUSED))
+        self.assertTrue(any("u-ann" in line and HASHED in line and OTHER_HASHED in line for line in logged.output),
+                        logged.output)
+        self.assertEqual((account.oauth, self.records.writes), (first, []))
+        # the migration writes the subject and the claim only on the record it read
+        marc = users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", oauth={"oidc": {"sub": HASHED}})
+        bound = {"oidc": {"sub": HASHED, "idp_sub": OTHER_HASHED}}
+        self.records.interleave = [lambda: setattr(marc, "oauth", copy.deepcopy(bound))]
+        with self.assertLogs("open_webui_homes", "WARNING"), self.assertRaises(Exception) as refusal:
+            self.signed_in(manager, {"sub": HASHED},
+                           lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marc", db=None))
+        self.assertEqual((refusal.exception.status_code, refusal.exception.detail), (403, homes.NAME_REUSED))
+        self.assertEqual((marc.oauth, self.records.writes), (bound, []))
+        # another key written in between stays
+        bea = users.accounts["u-bea"] = types.SimpleNamespace(id="u-bea", oauth={"oidc": {"sub": "bea"}})
+        self.records.interleave = [lambda: setattr(bea, "oauth", {"oidc": {"sub": "bea"}, "google": {"sub": "g1"}})]
+        self.assertIs(self.signed_in(manager, {"sub": HASHED}, lambda: users.get_user_by_oauth_sub("oidc", "bea")), bea)
+        self.assertEqual((bea.oauth, self.records.writes),
+                         ({"oidc": {"sub": "bea", "idp_sub": HASHED}, "google": {"sub": "g1"}}, ["u-bea"]))
+
+    def test_a_sign_in_that_other_writes_always_come_before_gives_up(self):
+        users, _, manager = self.guarded_sign_in()
+        account = users.accounts["u-cid"] = types.SimpleNamespace(id="u-cid", oauth={"oidc": {"sub": "cid"}})
+
+        def write(number):
+            return lambda: setattr(account, "oauth", {"oidc": {"sub": "cid"}, "other": {"sub": str(number)}})
+        self.records.interleave = [write(number) for number in range(50)]
+        with self.assertLogs("open_webui_homes", "WARNING") as logged, self.assertRaises(Exception) as refusal:
+            self.signed_in(manager, {"sub": HASHED}, lambda: users.get_user_by_oauth_sub("oidc", "cid"))
+        self.assertEqual((refusal.exception.status_code, refusal.exception.detail), (409, homes.CLAIM_CONTENDED))
+        self.assertTrue(any("u-cid" in line and HASHED in line for line in logged.output), logged.output)
+        # one read and one write that another write came before, for each attempt
+        self.assertEqual((len(self.records.interleave), self.records.writes), (50 - homes.CLAIM_ATTEMPTS, []))
+        self.assertNotIn(homes.IDP_SUBJECT, account.oauth["oidc"])
+
+    def test_a_sign_in_writes_no_subject_over_one_another_write_stored_meanwhile(self):
+        """The migration and the merge by e-mail replace the subject they read; when
+        another write stores another subject before theirs, they write nothing and
+        the user signs in again."""
+        users, _, manager = self.guarded_sign_in()
+        marc = users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", oauth={"oidc": {"sub": HASHED}})
+        taken = {"oidc": {"sub": "mallory"}}
+        self.records.interleave = [lambda: setattr(marc, "oauth", copy.deepcopy(taken))]
+        with self.assertLogs("open_webui_homes", "WARNING") as logged, self.assertRaises(Exception) as refusal:
+            self.signed_in(manager, {"sub": HASHED},
+                           lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marc", db=None))
+        self.assertEqual((getattr(refusal.exception, "status_code", None), getattr(refusal.exception, "detail", None)),
+                         (409, getattr(homes, "CLAIM_CONTENDED", None)))
+        self.assertTrue(any("u-marc" in line and HASHED in line and "mallory" in line for line in logged.output),
+                        logged.output)
+        self.assertEqual((marc.oauth, self.records.writes), (taken, []))
+        # the merge by e-mail of an account without a subject
+        frank = users.accounts["u-frank"] = types.SimpleNamespace(id="u-frank", oauth=None)
+        self.records.interleave = [lambda: setattr(frank, "oauth", copy.deepcopy(taken))]
+        with self.assertLogs("open_webui_homes", "WARNING"), self.assertRaises(Exception) as refusal:
+            self.signed_in(manager, {"sub": HASHED},
+                           lambda: users.update_user_oauth_by_id("u-frank", "oidc", "frank", db=None))
+        self.assertEqual((getattr(refusal.exception, "status_code", None), getattr(refusal.exception, "detail", None)),
+                         (409, getattr(homes, "CLAIM_CONTENDED", None)))
+        self.assertEqual((frank.oauth, self.records.writes), (taken, []))
+
+    def test_an_administrator_whose_account_binds_in_a_demoted_request_keeps_his_role(self):
+        """The guard sees an administrator as a user of the role user on /oauth/ and
+        /api/; the account the binding answers upstream is read as the database holds
+        it, so the sign-in of an administrator keeps the role admin."""
+        users, _, manager = self.guarded_sign_in()
+        users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", role="admin", oauth={"oidc": {"sub": HASHED}})
+        for variable, value in ((homes.DEMOTE, True), (homes.ACTING, "u-marc")):
+            token = variable.set(value)
+            self.addCleanup(variable.reset, token)
+        with self.assertLogs("open_webui_homes", "INFO"):
+            account = self.signed_in(manager, {"sub": HASHED},
+                                     lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marc", db=None))
+        self.assertEqual((account.role, account.oauth), ("admin", {"oidc": {"sub": "marc", "idp_sub": HASHED}}))
+        # the lookup the guard installs still reads him as a user there
+        self.assertEqual(asyncio.run(users.get_user_by_id("u-marc")).role, "user")
+
+    def test_the_token_exchange_signs_in_only_with_the_claim_sub_the_account_keeps(self):
+        """Upstream's token exchange finds the account by the subject of the user
+        info of the access token; the claim `sub` of that user info decides as in
+        the callback."""
+        users, _, manager = self.guarded_sign_in()
+        stored = {"oidc": {"sub": "heidi", "idp_sub": HASHED}}
+        heidi = users.accounts["u-heidi"] = types.SimpleNamespace(id="u-heidi", oauth=copy.deepcopy(stored))
+
+        def lookup():
+            return users.get_user_by_oauth_sub("oidc", "heidi", db=None)
+        self.assertIs(self.exchanged(manager, {"sub": HASHED, "preferred_username": "heidi"}, lookup), heidi)
+        for userinfo, detail in (({"sub": OTHER_HASHED, "preferred_username": "heidi"}, "NAME_REUSED"),
+                                 ({"preferred_username": "heidi"}, "SUB_MISSING")):
+            with self.subTest(userinfo=userinfo), self.assertLogs("open_webui_homes", "WARNING") as logged:
+                with self.assertRaises(Exception) as refusal:
+                    self.exchanged(manager, userinfo, lookup)
+                self.assertEqual((refusal.exception.status_code, refusal.exception.detail),
+                                 (403, getattr(homes, detail)))
+                self.assertTrue(any("u-heidi" in line and HASHED in line for line in logged.output), logged.output)
+        self.assertEqual((heidi.oauth, self.records.writes), (stored, []))
+        # another route is no sign-in, and the lookup stays upstream's
+        self.assertIs(self.exchanged(manager, {"sub": OTHER_HASHED}, lookup, path="/api/v1/auths/oauth/oidc/token"),
+                      heidi)
+        self.assertIs(self.exchanged(manager, {"sub": OTHER_HASHED}, lookup, method="GET"), heidi)
+        # an account without the claim keeps the one of its exchange, and the account
+        # of the claim `sub` takes the user name, as in the callback
+        users.accounts["u-ida"] = types.SimpleNamespace(id="u-ida", oauth={"oidc": {"sub": "ida"}})
+        self.exchanged(manager, {"sub": OTHER_HASHED}, lambda: users.get_user_by_oauth_sub("oidc", "ida"))
+        self.assertEqual(users.accounts["u-ida"].oauth, {"oidc": {"sub": "ida", "idp_sub": OTHER_HASHED}})
+        users.accounts["u-marc"] = types.SimpleNamespace(id="u-marc", oauth={"oidc": {"sub": HASHED}})
+        with self.assertLogs("open_webui_homes", "INFO"):
+            self.exchanged(manager, {"sub": HASHED},
+                           lambda: users.update_user_oauth_by_id("u-marc", "oidc", "marc", db=None))
+        self.assertEqual(users.accounts["u-marc"].oauth, {"oidc": {"sub": "marc", "idp_sub": HASHED}})
+
     def test_without_the_binding_of_an_account_to_its_subject_the_start_stops(self):
-        for name in ("update_user_oauth_by_id", "get_user_by_id"):
+        for module, owner, name in (("open_webui.models.users", "Users", "update_user_oauth_by_id"),
+                                    ("open_webui.models.users", "Users", "get_user_by_id"),
+                                    ("open_webui.models.users", "Users", "get_user_by_oauth_sub"),
+                                    ("open_webui.models.auths", "Auths", "insert_new_auth")):
             with self.subTest(name=name):
                 modules = self.modules(self.provider)
-                delattr(modules["open_webui.models.users"].Users, name)
+                delattr(getattr(modules[module], owner), name)
                 self.assertIn("a sign-in could take over the account of another user", self.stopped(modules))
+        for name in ("handle_callback", "_get_oidc_token"):
+            with self.subTest(name=name):
+                modules = self.modules(self.provider)
+                delattr(modules["open_webui.utils.oauth"].OAuthManager, name)
+                self.assertIn("a sign-in could take over the account of another user", self.stopped(modules))
+        # a function that is no coroutine would hand the wrapper no awaitable
+        for module, owner, name in (("open_webui.models.users", "Users", "get_user_by_oauth_sub"),
+                                    ("open_webui.models.auths", "Auths", "insert_new_auth"),
+                                    ("open_webui.utils.oauth", "OAuthManager", "handle_callback"),
+                                    ("open_webui.utils.oauth", "OAuthManager", "_get_oidc_token")):
+            with self.subTest(name=name, synchronous=True):
+                modules = self.modules(self.provider)
+                setattr(getattr(modules[module], owner), name, lambda *args, **kwargs: None)
+                self.assertIn(f"no coroutine {module}.{owner}.{name}; a sign-in could take over the account of "
+                              "another user", self.stopped(modules))
+        # the client of the token exchange is answered, not awaited
+        async def get_client(self, provider_name):
+            return None
+        for client in ("absent", None, get_client):
+            with self.subTest(get_client=client):
+                modules = self.modules(self.provider)
+                manager = modules["open_webui.utils.oauth"].OAuthManager
+                if client == "absent":
+                    delattr(manager, "get_client")
+                else:
+                    manager.get_client = client
+                self.assertIn("OAuthManager.get_client is no function that answers the client; a token exchange "
+                              "could take over the account of another user", self.stopped(modules))
+
+    def test_without_the_route_of_the_token_exchange_the_start_stops(self):
+        """The guard knows the token exchange by its path alone; a release that moves
+        the route, or serves another function there, would leave the claim `sub` of
+        an exchange unchecked."""
+        def other(request=None):
+            return None
+        missing = ("no route POST /api/v1/auths/oauth/{provider}/token/exchange of "
+                   "open_webui.routers.auths.token_exchange")
+        serves = "the application serves open_webui.routers.auths.token_exchange at "
+        for change, stop in (("absent", missing), ("endpoint", missing), ("module", missing),
+                             ("GET", serves + "GET /api/v1/auths/oauth/{provider}/token/exchange, where"),
+                             ("path", serves + "POST /api/v1/auths/oauth/{provider}/exchange, where"),
+                             ("second path", serves + "POST /api/v1/oauth/{provider}/token/exchange, where")):
+            with self.subTest(change=change):
+                modules = self.modules(self.provider)
+                app = self.app(modules)
+                route = app.routes[-1]
+                if change == "absent":
+                    app.routes.remove(route)
+                elif change == "GET":
+                    route.methods = {"GET"}
+                elif change == "path":
+                    route.path = "/api/v1/auths/oauth/{provider}/exchange"
+                elif change == "second path":
+                    # upstream keeps an older path of a route beside the newer one, as
+                    # /oauth/{provider}/callback beside the callback of today
+                    app.routes.append(types.SimpleNamespace(**{**vars(route),
+                                                               "path": "/api/v1/oauth/{provider}/token/exchange"}))
+                elif change == "endpoint":
+                    route.endpoint = route.dependant.call = other
+                else:
+                    del modules["open_webui.routers.auths"].token_exchange
+                self.assertIn(stop, self.stopped(modules, app=app))
+        # the route as FastAPI from 0.163 yields it from an included router, by its dependant alone
+        (self.backend / "fastapi" / "routing.py").write_text(
+            "def iter_route_contexts(routes):\n"
+            "    for route in routes:\n"
+            "        yield from getattr(route, 'included', [route])\n")
+        modules = self.modules(self.provider)
+        app = self.app(modules)
+        del app.routes[-1].endpoint
+        app.routes = [types.SimpleNamespace(path="", included=app.routes)]
+        homes.guard(app, object(), modules)
+        self.assertIs(app.user_middleware[-1].cls, homes.Guard)
 
     def test_without_the_delete_of_the_files_of_a_knowledge_base_the_start_stops(self):
         modules = self.modules(self.provider)

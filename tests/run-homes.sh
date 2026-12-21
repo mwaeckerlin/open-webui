@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # End to end of the per-user homes: the built image in
 # tests/e2e/docker-compose.homes.yml on an internal network. The homes are a
-# volume with the layout of the test client image: alice and bob owned by uid
-# 1000 with group 500, carol a link to the home of alice, dave without a home.
+# volume with the layout of the test client image: alice, bob and erin owned by
+# uid 1000 with group 500, carol a link to the home of alice, dave without a home.
 # The start refuses homes that are not mounted, the settings that let every
 # user search the vectors of others, the Python code and the runtimes of
 # administrators without OPEN_WEBUI_HOMES_ALLOW_ADMIN_CODE, the settings that
 # give administrators the content of others without
 # OPEN_WEBUI_HOMES_ALLOW_ADMIN_ACCESS, the sign-in through SAML and the password
 # sign-in. The image first runs with the
-# trusted header on a data volume, where alice and frank upload files, then on
+# trusted header on a data volume, where alice and frank upload files, and with
+# the sign-in through OpenID Connect by the claim `sub`, where erin signs in, then on
 # the same volume with OPEN_WEBUI_HOMES and the sign-in through OpenID Connect
 # against Keycloak, the stand-in chat model and llama.cpp for the embeddings:
 # tests/e2e/check_homes.py signs in through the redirects and the login form
@@ -124,11 +125,12 @@ refused_start start_refuses_the_password_sign_in_with_the_homes \
 
 "${COMPOSE[@]}" up -d stand-in embedding keycloak header || exit 1
 wait_healthy header || exit 1
+# erin signs in to the deployment before the homes through Keycloak
+wait_healthy keycloak || exit 1
 "${COMPOSE[@]}" run --rm --no-deps check legacy || FAIL=1
 collect_log "${LOG}" header || FAIL=1
 "${COMPOSE[@]}" rm -sf header > /dev/null || exit 1
 
-wait_healthy keycloak || exit 1
 wait_healthy embedding || exit 1
 "${COMPOSE[@]}" up -d homes || exit 1
 wait_healthy homes || exit 1

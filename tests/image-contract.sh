@@ -221,6 +221,60 @@ else
     _fail "start_and_variable_list_without_build_helper" "bin, list, required, WEBUI_AUTH, ENABLE_SIGNUP: ${START}"
 fi
 
+# with the homes, Records of open_webui_homes.py writes the subjects of an account
+# only over the column oauth it read: on the table user of Open WebUI in SQLite
+# through aiosqlite, with the JSON codec of Open WebUI, another write between the
+# read and the replace leaves the replace without effect, for a record of JSON, of
+# SQL NULL and of the JSON null alike, and the replace of the record read again
+# writes
+RECORDS=$(_python '
+import asyncio, contextlib, json, os, sys
+# open_webui.env refuses an import without the key the start of the image sets;
+# this container signs nothing
+os.environ.setdefault("WEBUI_SECRET_KEY", "image-contract-records")
+sys.path.insert(0, "/opt/open-webui/bin")
+import open_webui_homes as homes
+import open_webui.internal.db as db
+from open_webui.models.users import User
+from sqlalchemy import JSON, insert, null, text, update
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.pool import StaticPool
+engine = db._create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+sessions = async_sessionmaker(bind=engine, expire_on_commit=False)
+@contextlib.asynccontextmanager
+async def context(session=None):
+    async with sessions() as opened:
+        yield opened
+db.get_async_db_context = context
+bound = {"oidc": {"sub": "marc", "idp_sub": "h"}}
+async def check():
+    async with engine.begin() as connection:
+        await connection.run_sync(User.__table__.create)
+        for id, oauth in (("u-json", {"oidc": {"sub": "marc"}}), ("u-none", null()), ("u-null", JSON.NULL)):
+            await connection.execute(insert(User.__table__).values(id=id, name=id, oauth=oauth))
+        stored = [tuple(row) for row in await connection.execute(text("SELECT id, typeof(oauth) FROM \"user\" ORDER BY id"))]
+    records = homes.Records()
+    results = [stored, await records.read("u-missing")]
+    for id in ("u-json", "u-none", "u-null"):
+        found, read = await records.read(id)
+        async with sessions() as other:
+            await other.execute(update(User).where(User.id == id).values(oauth={"oidc": {"sub": "mallory"}}))
+            await other.commit()
+        late = await records.replace(id, read, bound)
+        _, between = await records.read(id)
+        again = await records.replace(id, between, bound)
+        _, now = await records.read(id)
+        results.append([id, found, read is None, read == "null", late, json.loads(between), again, json.loads(now)])
+    print(results)
+asyncio.run(check())')
+# the last line is the answer, the lines before it are the logs of Open WebUI
+RECORDS="${RECORDS##*$'\n'}"
+if [[ "${RECORDS}" == "[[('u-json', 'text'), ('u-none', 'null'), ('u-null', 'text')], (False, None), ['u-json', True, False, False, False, {'oidc': {'sub': 'mallory'}}, True, {'oidc': {'sub': 'marc', 'idp_sub': 'h'}}], ['u-none', True, True, False, False, {'oidc': {'sub': 'mallory'}}, True, {'oidc': {'sub': 'marc', 'idp_sub': 'h'}}], ['u-null', True, False, True, False, {'oidc': {'sub': 'mallory'}}, True, {'oidc': {'sub': 'marc', 'idp_sub': 'h'}}]]" ]]; then
+    _pass "records_write_the_subjects_only_over_the_record_they_read"
+else
+    _fail "records_write_the_subjects_only_over_the_record_they_read" "$(_end "${RECORDS}" 800)"
+fi
+
 # the readers of Open WebUI read an EPUB and an OpenDocument Text without network
 DOCUMENT=$(_python '
 import os, tempfile, zipfile

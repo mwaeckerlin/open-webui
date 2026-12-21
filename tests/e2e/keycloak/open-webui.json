@@ -58,6 +58,35 @@
       "firstName": "Mallory",
       "lastName": "Address",
       "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "id": "6f1d3c2a-8b4e-4f7a-9c1d-2e3f4a5b6c7d",
+      "username": "erin",
+      "enabled": true,
+      "email": "erin@e2e.test",
+      "emailVerified": true,
+      "firstName": "Erin",
+      "lastName": "Before",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "username": "eve",
+      "enabled": true,
+      "email": "erin@e2e.test",
+      "emailVerified": true,
+      "firstName": "Eve",
+      "lastName": "Address",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
+    },
+    {
+      "id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+      "username": "heidi",
+      "enabled": true,
+      "email": "heidi@e2e.test",
+      "emailVerified": true,
+      "firstName": "Heidi",
+      "lastName": "Earlier",
+      "credentials": [{ "type": "password", "value": "${HOMES_PASSWORD}", "temporary": false }]
     }
   ],
   "clients": [
@@ -68,10 +97,18 @@
       "publicClient": false,
       "clientAuthenticatorType": "client-secret",
       "secret": "${HOMES_SECRET}",
-      "redirectUris": ["${HOMES_REDIRECT_URI}"],
+      "redirectUris": ["${HOMES_REDIRECT_URI}", "${HOMES_HEADER_REDIRECT_URI}"],
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
       "attributes": { "pkce.code.challenge.method": "S256" }
+    },
+    {
+      "clientId": "exchange",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true
     }
   ]
 }

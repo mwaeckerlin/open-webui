@@ -1,6 +1,7 @@
 # End-to-end stack of tests/run-homes.sh, the per-user homes: the image under
-# test first with the trusted header of Authentik on a data volume, as
-# deployed before the homes, then on the same volume with OPEN_WEBUI_HOMES and
+# test first with the trusted header of Authentik and the sign-in through
+# OpenID Connect by the claim `sub` on a data volume, as deployed before the
+# homes, then on the same volume with OPEN_WEBUI_HOMES and
 # the sign-in through OpenID Connect against Keycloak, which stands in for
 # Authentik. The stand-in of tests/e2e/stand_in.py answers the chats and
 # llama.cpp of tests/e2e/embedding embeds the documents. The network is
@@ -38,6 +39,7 @@ services:
       HOMES_PASSWORD: ${HOMES_PASSWORD:?tests/run-homes.sh sets the password of the users}
       HOMES_SECRET: ${HOMES_OIDC_SECRET:?tests/run-homes.sh sets the client secret}
       HOMES_REDIRECT_URI: http://homes:8080/oauth/oidc/login/callback
+      HOMES_HEADER_REDIRECT_URI: http://header:8080/oauth/oidc/login/callback
     # the image has bash and no HTTP client: the readiness of its management port through /dev/tcp
     healthcheck:
       test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && while read -r line <&3; do case $$line in *'\"UP\"'*) exit 0 ;; esac; done; exit 1"]
@@ -46,15 +48,25 @@ services:
       start_period: 120s
       retries: 30
 
-  # the deployment before the homes, with the user and the sign-in of docker-compose.yml
+  # the deployment before the homes, with the user and the sign-in of
+  # docker-compose.yml, and the sign-in through OpenID Connect that names an
+  # account by the claim `sub`, as without OAUTH_SUB_CLAIM
   header:
     <<: *open-webui
     user: "100:1000"
     group_add:
       - "500"
+    secrets:
+      - oidc_client_secret
     environment:
       WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-authentik-email
       WEBUI_AUTH_TRUSTED_NAME_HEADER: X-authentik-name
+      ENABLE_OAUTH_SIGNUP: "true"
+      OAUTH_CLIENT_ID: open-webui
+      OAUTH_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      OPENID_PROVIDER_URL: http://keycloak:8080/realms/open-webui/.well-known/openid-configuration
+      OPENID_REDIRECT_URI: http://header:8080/oauth/oidc/login/callback
+      OAUTH_CODE_CHALLENGE_METHOD: S256
       # the administrator stores a webhook for every user at the stand-in, an
       # address of the internal network, which Open WebUI refuses without it
       ENABLE_LOCAL_WEB_FETCH: "true"
@@ -85,6 +97,9 @@ services:
       OPENID_PROVIDER_URL: http://keycloak:8080/realms/open-webui/.well-known/openid-configuration
       OPENID_REDIRECT_URI: http://homes:8080/oauth/oidc/login/callback
       OAUTH_CODE_CHALLENGE_METHOD: S256
+      # the check exchanges an access token of Keycloak, which the client
+      # `exchange` of the realm hands out, for a sign-in to Open WebUI
+      ENABLE_OAUTH_TOKEN_EXCHANGE: "true"
       ENABLE_LOGIN_FORM: "false"
       ENABLE_PASSWORD_AUTH: "false"
       # bob creates the knowledge base the administrator must not reach, and
@@ -160,6 +175,8 @@ services:
     entrypoint: ["/opt/open-webui/venv/bin/python", "/opt/open-webui-tests/check_homes.py"]
     environment:
       HOMES_PASSWORD: ${HOMES_PASSWORD:?tests/run-homes.sh sets the password of the users}
+      # the check gives the user name of a deleted user of Keycloak to a new one
+      HOMES_KEYCLOAK_PASSWORD: ${HOMES_KEYCLOAK_PASSWORD:?tests/run-homes.sh sets the password of the administrator}
     healthcheck:
       disable: true
     volumes:

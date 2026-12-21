@@ -11,13 +11,19 @@ The homes grant access through group 500 alone: their owner is uid 1000.
                              role user, upload files into the data directory;
                              alice opens the file of frank and stores a
                              webhook for every user. frank signs in through
-                             OpenID Connect only in the phase end.
+                             OpenID Connect only in the phase end. erin signs
+                             in through OpenID Connect, which names her
+                             account by her claim `sub`.
     check_homes.py homes     the deployment with the homes and OpenID Connect:
                              the account of alice is merged, bob is new; every
                              upload lands in the home of its owner, nobody
                              reaches the file of another, a home that is a
                              link or missing refuses the upload, the files of
-                             the data directory stay and a moved one is found
+                             the data directory stay and a moved one is found;
+                             erin signs in to her account of the claim `sub`
+                             and eve with her address does not, and a new
+                             person with the user name of a deleted one gets
+                             no sign-in to the account of that name
     check_homes.py end       the administrator reaches no knowledge base of
                              bob and no file of bob on any route: no other
                              sign-in, no forged token, no processing, no chat,
@@ -81,12 +87,14 @@ A phase runs past a failed step: the state it hands on names None for what an
 earlier phase did not reach, and a part of the phase that ends in an exception
 fails its own check, so every later case reports its result.
 """
+import contextlib
 import html
 import http.cookiejar
 import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import threading
@@ -135,6 +143,12 @@ IMAGE = "/app/backend/open_webui/static/favicon.png"
 # the most the Guard reads of a request of an administrator, OPEN_WEBUI_HOMES_BODY_LIMIT of the stack
 BODY_LIMIT = 65536
 PASSWORD = os.environ["HOMES_PASSWORD"]
+KEYCLOAK = "http://keycloak:8080"
+KEYCLOAK_PASSWORD = os.environ["HOMES_KEYCLOAK_PASSWORD"]
+# the claim `sub` Keycloak signs into the ID token of erin and heidi, their ids in the realm
+ERIN_SUB = "6f1d3c2a-8b4e-4f7a-9c1d-2e3f4a5b6c7d"
+HEIDI_SUB = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+DATABASE = "/data/webui.db"
 GROUP = 500
 LOGIN_FORM = re.compile(r"<form\b[^>]*\bid=\"kc-form-login\"[^>]*>")
 ACTION = re.compile(r"\baction=\"([^\"]+)\"")
@@ -295,31 +309,89 @@ class InternalHttp(http.cookiejar.DefaultCookiePolicy):
         return True
 
 
-def oidc_sign_in(username):
-    """The session token of a sign-in through OpenID Connect: the login of Open
-    WebUI redirects to Keycloak, the user posts the login form there, Keycloak
-    redirects to the callback of Open WebUI, which sets the cookie `token` and
-    redirects to /auth. The token, or None and what went wrong."""
+def oidc_landing(username, base):
+    """A sign-in through OpenID Connect: the login of Open WebUI redirects to
+    Keycloak, the user posts the login form there, Keycloak redirects to the
+    callback of Open WebUI, which sets the cookie `token` on success and
+    redirects to /auth, with the parameter `error` on a refusal. The token or
+    None, the address the sign-in ended at, and what went wrong before it got
+    there or None."""
     jar = http.cookiejar.CookieJar(InternalHttp())
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
     try:
-        with opener.open(HOMES + "/oauth/oidc/login", timeout=120) as response:
+        with opener.open(base + "/oauth/oidc/login", timeout=120) as response:
             page, at = response.read().decode(), response.geturl()
         form = LOGIN_FORM.search(page)
         action = ACTION.search(form.group(0)) if form else None
         if not action:
-            return None, f"no login form of Keycloak at {at}: {page[:300]}"
+            return None, at, f"no login form of Keycloak at {at}: {page[:300]}"
         data = urllib.parse.urlencode({"username": username, "password": PASSWORD, "credentialId": ""}).encode()
         with opener.open(urllib.request.Request(html.unescape(action.group(1)), data=data, method="POST"),
                          timeout=120) as response:
             response.read()
             landed = response.geturl()
     except OSError as error:
-        return None, f"the sign-in of {username} failed: {error}"
-    token = next((cookie.value for cookie in jar if cookie.name == "token"), None)
-    if not token or not landed.startswith(HOMES + "/auth") or "error=" in landed:
+        return None, None, f"the sign-in of {username} failed: {error}"
+    return next((cookie.value for cookie in jar if cookie.name == "token"), None), landed, None
+
+
+def oidc_sign_in(username, base=HOMES):
+    """The session token of a sign-in through OpenID Connect at base, or None and what went wrong."""
+    token, landed, problem = oidc_landing(username, base)
+    if problem:
+        return None, problem
+    if not token or not landed.startswith(base + "/auth") or "error=" in landed:
         return None, f"the sign-in of {username} ended at {landed} with {'a' if token else 'no'} token"
     return token, landed
+
+
+def refused_sign_in(username):
+    """The error a sign-in through OpenID Connect at the homes ends with on the
+    page /auth of Open WebUI, with no token, or None and what happened instead."""
+    token, landed, problem = oidc_landing(username, HOMES)
+    error = urllib.parse.parse_qs(urllib.parse.urlparse(landed or "").query).get("error", [None])[0]
+    if problem or token or not landed.startswith(HOMES + "/auth") or not error:
+        return None, problem or f"the sign-in of {username} ended at {landed} with {'a' if token else 'no'} token"
+    return error, landed
+
+
+def exchanged_token(username):
+    """Status and answer of upstream's token exchange at the homes for the access
+    token Keycloak hands username through the client `exchange` of the realm."""
+    form = urllib.parse.urlencode({"grant_type": "password", "client_id": "exchange", "username": username,
+                                   "password": PASSWORD, "scope": "openid profile email"}).encode()
+    status, text, _ = request("POST", KEYCLOAK + "/realms/open-webui/protocol/openid-connect/token", data=form,
+                              headers={"Content-Type": "application/x-www-form-urlencoded"})
+    if status != 200:
+        return status, f"no access token of {username} from Keycloak: {text[:200]}"
+    status, text, _ = request("POST", HOMES + "/api/v1/auths/oauth/oidc/token/exchange",
+                              {"token": parsed(text).get("access_token")})
+    return status, text
+
+
+def stored_oauth(user_id):
+    """The subjects the database of Open WebUI holds for the account, as upstream stores them in `user.oauth`."""
+    with contextlib.closing(sqlite3.connect(DATABASE, timeout=60)) as database:
+        row = database.execute('SELECT oauth FROM "user" WHERE id = ?', (user_id,)).fetchone()
+    return json.loads(row[0]) if row and row[0] else None
+
+
+def accounts_with_address(email):
+    with contextlib.closing(sqlite3.connect(DATABASE, timeout=60)) as database:
+        return database.execute('SELECT count(*) FROM "user" WHERE email = ?', (email,)).fetchone()[0]
+
+
+def keycloak_admin(method, path, body=None):
+    """Status and answer of a request of the administrator of Keycloak to its admin API of the realm."""
+    form = urllib.parse.urlencode({"grant_type": "password", "client_id": "admin-cli", "username": "admin",
+                                   "password": KEYCLOAK_PASSWORD}).encode()
+    status, text, _ = request("POST", KEYCLOAK + "/realms/master/protocol/openid-connect/token", data=form,
+                              headers={"Content-Type": "application/x-www-form-urlencoded"})
+    if status != 200:
+        return status, f"no token of the administrator of Keycloak: {text[:200]}"
+    status, text, _ = request(method, KEYCLOAK + f"/admin/realms/open-webui{path}", body,
+                              {"Authorization": f"Bearer {parsed(text).get('access_token')}"})
+    return status, text
 
 
 def layout():
@@ -327,7 +399,7 @@ def layout():
     root = os.lstat(ROOT)
     check("homes_reached_through_group_500", root.st_gid == GROUP and stat.S_IMODE(root.st_mode) == 0o2770,
           f"uid {root.st_uid} gid {root.st_gid} mode {oct(stat.S_IMODE(root.st_mode))}")
-    for name in ("alice", "bob"):
+    for name in ("alice", "bob", "erin"):
         info = os.lstat(os.path.join(ROOT, name))
         check(f"home_of_{name}_owned_by_uid_1000_group_500_mode_2770",
               stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) == (1000, GROUP)
@@ -389,8 +461,29 @@ def legacy():
           channel and channel_hook.get("id") and channel_hook.get("token"), f"status {status}: {text[:200]}")
     state["frank_channel"] = channel
     state["frank_channel_webhook"] = {key: channel_hook.get(key) for key in ("id", "token")}
-    with open(STATE, "w", encoding="utf-8") as handle:
-        json.dump(state, handle)
+    save_state(state)
+    section(before_the_homes, state)
+    save_state(state)
+
+
+def before_the_homes(state):
+    """erin signs in through OpenID Connect to the deployment before the homes,
+    which names an account by the claim `sub` without OAUTH_SUB_CLAIM: her
+    account carries her id in Keycloak as its subject, as an account of
+    Authentik carries its hashed user id, and keeps a chat and a setting."""
+    erin, detail = oidc_sign_in("erin", HEADER)
+    account = me(HEADER, erin or "")
+    check("erin_signs_in_through_openid_connect_before_the_homes", erin and account.get("role") == "user",
+          f"{detail}; {account}")
+    state["erin"] = account.get("id")
+    oauth = stored_oauth(state["erin"]) if state["erin"] else None
+    check("before_the_homes_the_subject_of_erin_is_her_claim_sub", oauth == {"oidc": {"sub": ERIN_SUB}}, oauth)
+    state["erin_chat"] = new_chat(HEADER, erin or "", "Of erin before the homes")
+    state["erin_setting"] = f"The system prompt of erin {uuid.uuid4().hex}"
+    status, text, _ = request("POST", HEADER + "/api/v1/users/user/settings/update",
+                              {"ui": {"system": state["erin_setting"]}}, bearer(erin or ""))
+    check("before_the_homes_erin_keeps_a_chat_and_a_setting", state["erin_chat"] and status == 200,
+          f"chat {state['erin_chat']}; settings status {status}: {text[:200]}")
 
 
 def homes():
@@ -511,6 +604,96 @@ def homes():
           f"delete {status}, read afterwards {gone}")
     status, _, _ = request("DELETE", HOMES + f"/api/v1/files/{bob_file}", headers=bearer(bob))
     check("bob_deletes_his_file_from_his_home", status == 200 and not os.path.lexists(bob_path), f"status {status}")
+
+    section(subject_of_the_identity_provider, state)
+    section(reused_user_name, state)
+    save_state(state)
+
+
+def subject_of_the_identity_provider(state):
+    """The account erin made before the homes, whose subject is her claim `sub`:
+    eve, another person of Keycloak with the address of erin, gets no sign-in
+    to it, and its subject stays; erin signs in to it, because her ID token
+    carries that subject as its claim `sub`, and it keeps its id, chat and
+    setting, takes her user name as its subject with her claim `sub` beside it,
+    and her upload lands in /home/erin."""
+    erin_id = state["erin"]
+    error, detail = refused_sign_in("eve")
+    check("a_person_with_the_address_of_erin_gets_no_sign_in_to_her_account_of_the_claim_sub",
+          error and "same e-mail address" in error, detail)
+    oauth = stored_oauth(erin_id) if erin_id else None
+    check("after_the_refusal_the_account_of_erin_keeps_her_claim_sub_as_its_subject",
+          oauth == {"oidc": {"sub": ERIN_SUB}}, oauth)
+
+    erin, detail = oidc_sign_in("erin")
+    check("erin_signs_in_to_her_account_of_the_claim_sub_with_the_homes", erin, detail)
+    erin = erin or ""
+    account = me(HOMES, erin)
+    check("the_account_of_the_claim_sub_keeps_its_id_and_role", erin_id and account.get("id") == erin_id
+          and account.get("role") == "user", account)
+    check("the_account_of_the_claim_sub_keeps_its_chat", state["erin_chat"] in chats(HOMES, erin), state["erin_chat"])
+    status, text, _ = request("GET", HOMES + "/api/v1/users/user/settings", headers=bearer(erin))
+    check("the_account_of_the_claim_sub_keeps_its_setting",
+          status == 200 and (parsed(text) or {}).get("ui", {}).get("system") == state["erin_setting"],
+          f"status {status}: {text[:200]}")
+    oauth = stored_oauth(erin_id) if erin_id else None
+    check("the_account_of_the_claim_sub_takes_the_user_name_as_its_subject_and_keeps_the_claim_sub",
+          oauth == {"oidc": {"sub": "erin", "idp_sub": ERIN_SUB}}, oauth)
+    status, file_id, text = upload(HOMES, erin, "harbour.md")
+    path = home_file("erin", file_id, "harbour.md")
+    check("after_the_sign_in_the_upload_of_erin_lands_in_her_home",
+          status == 200 and os.path.isfile(path) and stored(path) == fixture("harbour.md"), f"status {status}: {text}")
+    erin, detail = oidc_sign_in("erin")
+    oauth = stored_oauth(erin_id) if erin_id else None
+    check("erin_signs_in_again_to_the_same_account_and_its_subjects_stay",
+          erin_id and me(HOMES, erin or "").get("id") == erin_id
+          and oauth == {"oidc": {"sub": "erin", "idp_sub": ERIN_SUB}}, f"{detail}; {oauth}")
+
+
+def reused_user_name(state):
+    """heidi signs up as a new user, and her account keeps her claim `sub`
+    beside her user name; without it, as the homes before 1.0.20 stored an
+    account, her next sign-in keeps it again. Then Keycloak deletes heidi and
+    gives her user name to a new person with another claim `sub`: the new
+    person gets no sign-in to the account of heidi, which stays as it was, and
+    no account of her own."""
+    heidi, detail = oidc_sign_in("heidi")
+    check("heidi_signs_up_through_openid_connect", heidi, detail)
+    heidi_id = me(HOMES, heidi or "").get("id")
+    state["heidi"] = heidi_id
+    kept = {"oidc": {"sub": "heidi", "idp_sub": HEIDI_SUB}}
+    oauth = stored_oauth(heidi_id) if heidi_id else None
+    check("the_account_of_a_new_user_keeps_the_claim_sub_beside_the_user_name", oauth == kept, oauth)
+    if heidi_id:
+        # the homes before 1.0.20 stored the subject without the claim `sub`, and
+        # every sign-in now stores it, so the check writes the record in that form
+        with contextlib.closing(sqlite3.connect(DATABASE, timeout=60)) as database:
+            database.execute('UPDATE "user" SET oauth = ? WHERE id = ?',
+                             (json.dumps({"oidc": {"sub": "heidi"}}), heidi_id))
+            database.commit()
+    heidi, detail = oidc_sign_in("heidi")
+    oauth = stored_oauth(heidi_id) if heidi_id else None
+    check("an_account_without_the_claim_sub_keeps_the_one_of_its_next_sign_in",
+          heidi and me(HOMES, heidi).get("id") == heidi_id and oauth == kept, f"{detail}; {oauth}")
+
+    status, text = keycloak_admin("DELETE", f"/users/{HEIDI_SUB}")
+    created, answer = keycloak_admin("POST", "/users", {
+        "username": "heidi", "enabled": True, "email": "heidi.later@e2e.test", "emailVerified": True,
+        "firstName": "Heidi", "lastName": "Later",
+        "credentials": [{"type": "password", "value": PASSWORD, "temporary": False}]})
+    check("keycloak_gives_the_user_name_of_the_deleted_heidi_to_a_new_person", status == 204 and created == 201,
+          f"delete {status}: {text[:200]}; create {created}: {answer[:200]}")
+    error, detail = refused_sign_in("heidi")
+    oauth = stored_oauth(heidi_id) if heidi_id else None
+    check("a_new_person_with_the_user_name_of_heidi_gets_no_sign_in_to_her_account",
+          error and "same user name" in error and oauth == kept, f"{detail}; {oauth}")
+    check("the_new_person_with_the_user_name_of_heidi_gets_no_account", accounts_with_address(
+        "heidi.later@e2e.test") == 0, accounts_with_address("heidi.later@e2e.test"))
+    status, text = exchanged_token("heidi")
+    oauth = stored_oauth(heidi_id) if heidi_id else None
+    check("the_token_exchange_of_the_new_person_with_the_user_name_of_heidi_signs_in_to_no_account",
+          status == 403 and "same user name" in text and oauth == kept
+          and accounts_with_address("heidi.later@e2e.test") == 0, f"{status}: {text[:300]}; {oauth}")
 
 
 def end():
